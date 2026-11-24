@@ -22,6 +22,7 @@ Re-run without `--local` any time to connect.
 The installer detects whichever agents you run and sets up, for every agent it finds:
 
 - **Safety floor.** `rm -rf /`, `mkfs`, `dd` to a disk and fork bombs are always refused. Force-push, destructive SQL through a database CLI, `curl | sh` and deleting outside the working directory ask first. In a connected interactive install (without `--all` or `--only`) the installer asks "Keep the safety floor on? (Y/n)" and the default is on. Other installs leave it on without asking. An owner or admin can turn the ask tier off later on the Policies page. The always-refused list can't be changed.
+- **Personal data removal.** A connected install asks "Remove personal data before the model sees it? (Y/n)" and the default is yes. `ACP_PII=on` or `ACP_PII=off` answers it for you; with no terminal, or with `--all` or `--only`, it is on without asking. The answer sets a new workspace; an existing workspace keeps its setting. Change it any time with `/acp-pii off` (or `on`) in your agent.
 - **Your rules, one place.** `allow` / `ask` / `deny` per tool, applied the same way to every agent. They live in the shared console (connected) or in `~/.acp/policy.json` (`--local`).
 - **A log of what happened.** The live activity feed in the console, or `tail -f ~/.acp/audit.jsonl` in `--local` mode.
 
@@ -66,7 +67,7 @@ This repo is the canonical source of `install.sh`. The copy served at `agenticco
 
 - Run non-interactively if credentials already exist. It asks "Reconfigure? (y/N)".
 - Install to directories you don't own. It writes only to `$HOME/.acp/`, `$HOME/.codex/`, `$HOME/.claude/` and `$HOME/.cursor/` (plus the config paths of other agents you picked).
-- Send tool-call data anywhere but ACP's API (`api.agenticcontrolplane.com`, and `cloud.agenticcontrolplane.com` during sign-in). In a connected install it sends one install report to ACP at the end: outcome, exit code, the step that failed, OS and architecture, which agents you chose, and your answer to the floor question. Set `ACP_NO_REPORT=1` to skip it. In `--local` mode no tool-call data leaves your machine; decisions run on-device from `~/.acp/decide.mjs` and `~/.acp/policy.json`. The installer itself downloads hooks and plugins from GitHub, npm and PyPI.
+- Send tool-call data anywhere but ACP's API (`api.agenticcontrolplane.com`, and `cloud.agenticcontrolplane.com` during sign-in). In a connected install it sends one install report to ACP at the end: outcome, exit code, the step that failed, OS and architecture, which agents you chose, your answer to the floor question, and whether personal data removal is on or off. Set `ACP_NO_REPORT=1` to skip it. In `--local` mode no tool-call data leaves your machine; decisions run on-device from `~/.acp/decide.mjs` and `~/.acp/policy.json`. The installer itself downloads hooks and plugins from GitHub, npm and PyPI.
 - Change anything outside the client config files above. Cloud mode adds one marked PATH line to your shell rc for `claude-acp`. Local mode touches no rc files.
 - Compile anything. It's a shell and Node.js script. For some agents it runs `npm install -g` or `pip install` to fetch their plugin.
 

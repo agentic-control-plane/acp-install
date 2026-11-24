@@ -30,6 +30,13 @@ set -e
 #       --all/--only skip the Y/n question. --local prints the floor line
 #       and asks nothing. Only a typed answer is reported (step 7).
 #
+#       Personal data, asked right after: "Remove personal data before the
+#       model sees it? (Y/n)". Enter means yes. ACP_PII=on|off answers it
+#       for you. With no terminal, or with --all/--only, nothing is asked
+#       and the answer is on. The answer is always reported (step 7) and
+#       sets a new workspace only; an existing workspace keeps its setting.
+#       Change it later with /acp-pii off (or on). Not asked with --local.
+#
 #   2. Write ~/.acp/govern.mjs (the hook dispatcher script — shared across clients)
 #
 #   3. Register PreToolUse + PostToolUse hooks in each detected client's config:
@@ -52,7 +59,8 @@ set -e
 #   7. Tell ACP whether the install finished: one POST to
 #      $API_BASE/install/report with the outcome, the step that failed,
 #      OS/arch, which clients were chosen, the safety floor answer if you
-#      typed one (step 1c; `floor` is absent otherwise), and the exit code — tied to
+#      typed one (step 1c; `floor` is absent otherwise), the personal data
+#      answer (step 1c; `pii` is on or off), and the exit code — tied to
 #      your workspace if a key is already on this machine. No paths, no
 #      file contents, no command output. Skipped in --local mode; opt
 #      out with ACP_NO_REPORT=1.
@@ -125,21 +133,66 @@ _ACP_REPORTED=false
 # as "no change" and keeps the first answer it recorded.
 _ACP_FLOOR_ENV="${ACP_FLOOR:-}"
 ACP_FLOOR=""
+# Personal data answer (step 1c). Unlike the floor, the default is written,
+# not implied: once the step has run ACP_PII is always on or off, typed or
+# not, and the beacon carries it. It stays empty only when the step never
+# ran (--local, --update, nothing detected). The gateway acts on it for a
+# workspace this install creates and ignores it for an existing one.
+_ACP_PII_ENV="${ACP_PII:-}"
+ACP_PII=""
 _acp_report() {  # $1 = failed|completed, $2 = exit code; echoes "sent" on success
   [ "$LOCAL_MODE" = true ] && return 0
   [ "${ACP_NO_REPORT:-}" = "1" ] && return 0
   command -v curl >/dev/null 2>&1 || return 0
   _ACP_REPORTED=true
-  local harnesses key auth="" floor_field=""
+  local harnesses key auth="" floor_field="" pii_field=""
   case "$ACP_FLOOR" in on|off) floor_field=",\"floor\":\"$ACP_FLOOR\"" ;; esac
+  case "$ACP_PII" in on|off) pii_field=",\"pii\":\"$ACP_PII\"" ;; esac
   harnesses="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/g; s/ /-/g')"
   key="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
   case "$key" in gsk_*) auth="Authorization: Bearer $key" ;; esac
   if curl -s -m 5 -o /dev/null -X POST "$API_BASE/install/report" \
       -H "Content-Type: application/json" ${auth:+-H "$auth"} \
-      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$_ACP_FAIL_AT\"$floor_field}" \
+      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$_ACP_FAIL_AT\"$floor_field$pii_field}" \
       </dev/null >/dev/null 2>&1; then
     echo sent
+  fi
+}
+# Step 1c, personal data. $1 = the terminal to read the answer from. On
+# unless someone says otherwise: ACP_PII=on|off answers without asking, and
+# no terminal or --all/--only means on without asking. Enter means yes.
+_acp_pii_step() {
+  local reply="" asked=false
+  ACP_PII=on
+  case "$_ACP_PII_ENV" in
+    on|off) ACP_PII="$_ACP_PII_ENV" ;;
+    *)
+      if [ -z "$ACP_ONLY" ] && ( : <"$1" ) 2>/dev/null; then
+        asked=true
+        printf "  Remove personal data before the model sees it? (Y/n) "
+        if read -r reply <"$1" 2>/dev/null; then
+          reply="$(printf '%s' "$reply" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          case "$reply" in n|no) ACP_PII=off ;; esac
+        fi
+      fi
+      ;;
+  esac
+  if [ "$asked" = false ]; then
+    echo "  Personal data removal: $ACP_PII."
+  elif [ "$ACP_PII" = off ]; then
+    echo "  Personal data removal off. Turn it on any time with /acp-pii on."
+  fi
+}
+# The end-of-install line. $1 = reused when this run kept a key that was
+# already on the machine: that workspace exists, so the answer changed nothing.
+_acp_pii_summary() {
+  case "$ACP_PII" in on|off) ;; *) return 0 ;; esac
+  if [ "$1" = reused ]; then
+    echo "  Your workspace keeps its current setting for personal data removal. Change it with /acp-pii off (or on)."
+  elif [ "$ACP_PII" = on ]; then
+    echo "  Personal data removal: on. Change it any time with /acp-pii off."
+  else
+    echo "  Personal data removal: off. Change it any time with /acp-pii on."
   fi
 }
 # Where set -e fired: line number + the failing command's program name
@@ -649,6 +702,12 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
     if [ "$ACP_FLOOR" = off ]; then
       echo "  Safety floor off for this workspace. Turn it back on any time from the console's Policies page."
     fi
+  fi
+
+  # ── Step 1c: personal data ─────────────────────────────────────────
+  # Removal happens at the gateway, so --local has nothing to ask about.
+  if [ "$LOCAL_MODE" != true ]; then
+    _acp_pii_step /dev/tty
   fi
 
   # The gate reaches every install block below through these flags alone —
@@ -4042,6 +4101,8 @@ if [ -f "$CREDS_FILE" ]; then
     echo "  You're all set. View your audit logs:"
     echo "  $DASHBOARD_BASE/activity"
     echo ""
+    _acp_pii_summary reused
+    echo ""
     # Hooks were rewritten with the existing key, so this is a finished
     # install; report it so a typed floor answer (step 1c) reaches the
     # workspace (no answer typed = no `floor` field). step=rerun keeps these out of the first-install funnel (install_completed
@@ -4310,6 +4371,16 @@ if [ "$HAS_COPILOT" = true ]; then
   echo "  Cloud coding-agent runs read only the repo's .github/hooks/: https://agenticcontrolplane.com/integrations/copilot#repo"
 fi
 echo ""
+if [ "${ACP_UNGOVERNED:-false}" != true ]; then
+  # A key that was already here belongs to an existing workspace, which
+  # keeps its own setting; only a workspace this run created takes the answer.
+  if [ -n "$CREDS_BEFORE" ] && [ "$(cat "$CREDS_FILE" 2>/dev/null || true)" = "$CREDS_BEFORE" ]; then
+    _acp_pii_summary reused
+  else
+    _acp_pii_summary new
+  fi
+  echo ""
+fi
 # The exit, named at the entrance. Someone who cannot see how to leave
 # reads the install as something done TO them; the removal path is part of
 # the pitch, not an admission. Also lists what we wrote, because the
