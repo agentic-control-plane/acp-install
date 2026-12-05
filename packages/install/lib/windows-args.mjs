@@ -31,8 +31,7 @@ export function mapWindowsArgs(argv) {
       if (!VALUE.test(v)) return usage("Invalid value for --agent.");
       add("-Agent");
       add("-AgentName", v);
-    } else if (a === "--wait") add("-Wait");
-    else if (a === "--local" || a === "--no-login") return usage(LOCAL_ON_WINDOWS);
+    } else if (a === "--local" || a === "--no-login") return usage(LOCAL_ON_WINDOWS);
     else return usage(`Unknown option on Windows: ${a}. Run: npx -y @agenticcontrolplane/install --help`);
   }
   return { args: out };

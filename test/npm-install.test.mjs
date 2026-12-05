@@ -252,7 +252,6 @@ const WIN_ROWS = [
   [["--update"], ["-Update"]],
   [["--agent"], ["-Agent"]],
   [["--agent=codex"], ["-Agent", "-AgentName", "codex"]],
-  [["--wait"], ["-Wait"]],
   [["--all", "--yes", "--update"], ["-All", "-Update"]],
   [[], []],
 ];
@@ -286,6 +285,7 @@ for (const flag of ["--local", "--no-login"]) {
 
 for (const [argv, message] of [
   [["--bogus"], /^Unknown option on Windows: --bogus\./],
+  [["--wait"], /^Unknown option on Windows: --wait\./],
   [["--only=-Update"], /^Invalid value for --only\.$/],
   [["--only="], /^Invalid value for --only\.$/],
   [["--agent=-x"], /^Invalid value for --agent\.$/],
@@ -330,7 +330,36 @@ test("win32 tries powershell.exe, then pwsh.exe, when the first fails to start",
 test("win32 never spawns PowerShell by bare name", async () => {
   const spawn = fakeSpawn();
   await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS, WIN_PWSH) });
+  assert.equal(spawn.calls.length, 1);
   for (const c of spawn.calls) assert.ok(win32.isAbsolute(c.cmd), c.cmd);
+});
+
+test("win32 ignores a relative SystemRoot and uses C:\\Windows", async () => {
+  const spawn = fakeSpawn();
+  await runMain({ argv: [], env: { SystemRoot: "." }, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS) });
+  assert.deepEqual(spawn.calls.map((c) => c.cmd), [WIN_PS]);
+});
+
+for (const argv of [["--all", "--help"], ["--only=cursor", "-h"], ["--local", "--version"]]) {
+  test(`${JSON.stringify(argv)} prints and exits 0 without spawning`, async () => {
+    for (const platform of ["linux", "win32"]) {
+      const spawn = fakeSpawn();
+      const r = await runMain({ argv, platform, pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS) });
+      assert.equal(r.code, 0);
+      assert.notEqual(r.out, "");
+      assert.equal(spawn.calls.length, 0);
+    }
+  });
+}
+
+test("--dry-run exits 64 and spawns nothing", async () => {
+  for (const platform of ["linux", "win32"]) {
+    const spawn = fakeSpawn();
+    const r = await runMain({ argv: ["--all", "--dry-run"], platform, pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS) });
+    assert.equal(r.code, 64);
+    assert.equal(r.err, "There is no dry run. Nothing was run.");
+    assert.equal(spawn.calls.length, 0);
+  }
 });
 
 test("win32 with neither PowerShell exits 69 and spawns nothing", async () => {

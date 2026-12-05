@@ -21,6 +21,7 @@ export const MESSAGES = {
   integrity: "The bundled installer failed its integrity check. Nothing was run.",
   noBash: "ACP needs bash to install on this system.",
   noPowerShell: "ACP needs PowerShell to install on this system.",
+  noDryRun: "There is no dry run. Nothing was run.",
   noWindowsInstaller:
     "The Windows installer is not in this package version yet. In PowerShell, run: irm https://agenticcontrolplane.com/install.ps1 | iex",
 };
@@ -36,20 +37,34 @@ installer (except --local) and others are refused.
 
   --all, --yes, -y   set up every agent found, without asking
   --only=a,b         set up only these agents, for example --only=claude-code,cursor
-  --local            no account; everything stays on this machine (macOS and Linux)
+  --update           refresh hooks and launchers for agents already set up;
+                     no sign-in, and the saved key is left as it is
+  --agent            tell ACP a coding agent is running the install (only reported)
+  --agent=<name>     the same, naming the agent
+  --local            no account; everything stays on this machine (macOS and Linux only)
 
 Commands of this package:
-  connect            run ~/.acp/bin/acp-connect, written by the installer
+  connect            as the first word: run ~/.acp/bin/acp-connect, written by the installer
   --version          print the package and installer versions
-  --help             print this help
+  --help, -h         print this help
+
+--version and --help work anywhere on the line, and then nothing else runs.
+There is no dry run: --dry-run is refused and nothing runs.
 
 Remove ACP: acp-uninstall
 Source: https://github.com/agentic-control-plane/acp-install`;
 
+// The first of the given values that is an absolute Windows path, else the default.
+function absWin(values, fallback) {
+  return values.find((v) => typeof v === "string" && v && win32.isAbsolute(v)) || fallback;
+}
+
 export function powershellCandidates(env) {
+  const root = absWin([env.SystemRoot, env.windir], "C:\\Windows");
+  const programFiles = absWin([env.ProgramFiles], "C:\\Program Files");
   return [
-    win32.join(env.SystemRoot || env.windir || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    win32.join(env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe"),
+    win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    win32.join(programFiles, "PowerShell", "7", "pwsh.exe"),
   ];
 }
 
@@ -120,14 +135,20 @@ export async function main({
   const childEnv = { ...env, ACP_INSTALL_VIA: "npx" };
   const first = argv[0];
 
-  if (first === "--version") {
+  // These are the wrapper's own wherever they appear. The installer ignores
+  // flags it does not know, so passing one on would run a real install.
+  if (argv.includes("--help") || argv.includes("-h")) {
+    stdout(HELP);
+    return 0;
+  }
+  if (argv.includes("--version")) {
     const rev = (isWin ? manifest?.rev_ps1 : manifest?.rev_sh) || "unknown";
     stdout(`${PKG.name} ${PKG.version} (installer ${rev})`);
     return 0;
   }
-  if (first === "--help" || first === "-h") {
-    stdout(HELP);
-    return 0;
+  if (argv.includes("--dry-run")) {
+    stderr(MESSAGES.noDryRun);
+    return 64;
   }
 
   if (first === "connect") {

@@ -63,18 +63,35 @@ Tagging stays a manual step: an installer release is a critical path.
 tarball and fails when its bundled installer differs from the live checksums.
 That failure means the package is behind the site: resync and release.
 
-The first publish is manual, from a real terminal. First run the tests and
-compare `install.sh` with the live checksum, then publish from
-`packages/install`:
+The first publish is manual, from a real terminal at the repo root, with
+Node 22 (the glob form of `node --test` needs Node 21 or newer). The chain
+stops before `npm publish` if a test fails or the checksum differs:
 
 ```bash
-node --test "test/*.test.mjs"
-test "$(shasum -a 256 install.sh | awk '{print $1}')" = \
-     "$(curl -fsS https://agenticcontrolplane.com/install.sh.sha256 | awk '{print $1}')" \
-  && echo "install.sh matches the live checksum"
-cd packages/install && npm publish --access public
+node --test "test/*.test.mjs" \
+&& { have="$(shasum -a 256 install.sh | awk '{print $1}')"; \
+     want="$(curl -fsS https://agenticcontrolplane.com/install.sh.sha256 | awk '{print $1}')"; \
+     if [ -n "$want" ] && [ "$have" = "$want" ]; then echo "install.sh matches the live checksum"; \
+     else echo "install.sh ($have) does not match the live checksum (${want:-none}). Resync first." >&2; false; fi; } \
+&& cd packages/install \
+&& npm pack --dry-run \
+&& npm publish --access public
 ```
+
+The `npm pack --dry-run` listing must contain `scripts/install.sh` and
+`scripts/manifest.json` (and `scripts/install.ps1` once the mirror has it).
+If they are missing, stop: the build did not run.
 
 After it, set the package's trusted publisher
 on npmjs.com to repository `agentic-control-plane/acp-install`, workflow
 `publish-install.yml`.
+
+Before the first publish, also:
+
+- Restrict who can create `install-v*` tags (a tag ruleset), or run the
+  publish job in a protected environment and name that environment in the
+  npm trusted-publisher settings. The workflow's checks live in the workflow
+  file of the tagged commit, so whoever can push a tag can change them.
+- Do not publish a version whose bundled installer does not yet write
+  `~/.acp/bin/acp-connect`. Otherwise `connect` tells a user who has ACP
+  installed that it is not installed.
