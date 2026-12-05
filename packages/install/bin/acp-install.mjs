@@ -30,7 +30,9 @@ const HELP = `Usage: npx -y @agenticcontrolplane/install [options]
 
 Runs the Agentic Control Plane installer bundled in this package, after
 checking it against the sha256 recorded when the package was built.
-Options are passed to the installer unchanged:
+On macOS and Linux, options are passed to the installer unchanged. On
+Windows, the options listed here are translated for the PowerShell
+installer (except --local) and others are refused.
 
   --all, --yes, -y   set up every agent found, without asking
   --only=a,b         set up only these agents, for example --only=claude-code,cursor
@@ -43,6 +45,13 @@ Commands of this package:
 
 Remove ACP: acp-uninstall
 Source: https://github.com/agentic-control-plane/acp-install`;
+
+export function powershellCandidates(env) {
+  return [
+    win32.join(env.SystemRoot || env.windir || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    win32.join(env.ProgramFiles || "C:\\Program Files", "PowerShell", "7", "pwsh.exe"),
+  ];
+}
 
 function readManifest(pkgDir) {
   try {
@@ -97,6 +106,7 @@ export async function main({
   pkgDir = PKG_DIR,
   spawn = nodeSpawn,
   nodeVersion = process.versions.node,
+  exists = existsSync,
   stdout = (s) => process.stdout.write(s + "\n"),
   stderr = (s) => process.stderr.write(s + "\n"),
 } = {}) {
@@ -125,7 +135,7 @@ export async function main({
     const script = isWin
       ? win32.join(home, ".acp", "bin", "acp-connect.js")
       : posix.join(home, ".acp", "bin", "acp-connect");
-    if (!existsSync(script)) {
+    if (!exists(script)) {
       stderr(MESSAGES.notInstalled);
       return 1;
     }
@@ -138,7 +148,7 @@ export async function main({
       stderr(mapped.message);
       return mapped.code;
     }
-    if (!manifest?.files?.["install.ps1"] && !existsSync(join(pkgDir, "scripts", "install.ps1"))) {
+    if (!manifest?.files?.["install.ps1"] && !exists(join(pkgDir, "scripts", "install.ps1"))) {
       stderr(MESSAGES.noWindowsInstaller);
       return 69;
     }
@@ -148,7 +158,10 @@ export async function main({
     }
     const ps1 = win32.join(pkgDir, "scripts", "install.ps1");
     const psArgs = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, ...mapped.args];
-    for (const exe of ["powershell.exe", "pwsh"]) {
+    // Absolute paths only: on Windows a bare name is looked up in the current
+    // directory before PATH.
+    for (const exe of powershellCandidates(env)) {
+      if (!exists(exe)) continue;
       try {
         return await run(spawn, exe, psArgs, childEnv);
       } catch (err) {

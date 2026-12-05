@@ -31,7 +31,7 @@ jobs:
         run: |
           curl -sf https://agenticcontrolplane.com/install.sh -o /tmp/live.sh
           if ! diff -q install.sh /tmp/live.sh; then
-            echo "::error::the live script differs from install.sh in this repo (the source of truth) — re-sync the served mirror from this repo."
+            echo "::error::the live script differs from install.sh in this repo, which mirrors the copy served at agenticcontrolplane.com — resync this repo from the live script (see SYNC.md)."
             diff install.sh /tmp/live.sh | head -40
             exit 1
           fi

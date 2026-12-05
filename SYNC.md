@@ -50,8 +50,9 @@ To release:
    v="$(node -p 'require("./packages/install/package.json").version')"
    git tag "install-v$v" && git push origin "install-v$v"
    ```
-4. `.github/workflows/publish-install.yml` runs `node --test test/`, checks the
-   tag equals `install-v<version>`, checks each mirrored installer's sha256
+4. `.github/workflows/publish-install.yml` checks the tagged commit is on
+   `main`, runs `node --test "test/*.test.mjs"`, checks the tag equals
+   `install-v<version>`, checks each mirrored installer's sha256
    against `https://agenticcontrolplane.com/<file>.sha256`, then runs
    `npm publish --provenance --access public` through npm trusted publishing
    (no npm token is stored in this repo).
@@ -62,7 +63,18 @@ Tagging stays a manual step: an installer release is a critical path.
 tarball and fails when its bundled installer differs from the live checksums.
 That failure means the package is behind the site: resync and release.
 
-The first publish is manual, from a real terminal in `packages/install`
-(`npm publish --access public`). After it, set the package's trusted publisher
+The first publish is manual, from a real terminal. First run the tests and
+compare `install.sh` with the live checksum, then publish from
+`packages/install`:
+
+```bash
+node --test "test/*.test.mjs"
+test "$(shasum -a 256 install.sh | awk '{print $1}')" = \
+     "$(curl -fsS https://agenticcontrolplane.com/install.sh.sha256 | awk '{print $1}')" \
+  && echo "install.sh matches the live checksum"
+cd packages/install && npm publish --access public
+```
+
+After it, set the package's trusted publisher
 on npmjs.com to repository `agentic-control-plane/acp-install`, workflow
 `publish-install.yml`.

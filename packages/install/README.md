@@ -10,7 +10,7 @@ npx -y @agenticcontrolplane/install
 
 The package contains the ACP installer, `install.sh` (and `install.ps1` on Windows, once it is in a release), copied byte for byte from [agentic-control-plane/acp-install](https://github.com/agentic-control-plane/acp-install) when the package is built. Before running anything, it checks the script's sha256 against `scripts/manifest.json` in the package. If they differ, it stops and runs nothing.
 
-It has no dependencies and no install scripts. Options are passed to the installer unchanged, for example `--all`, `--only=claude-code,cursor` or `--local`. What the installer writes is described in the [repository README](https://github.com/agentic-control-plane/acp-install#what-the-installer-does) and, file by file, at [agenticcontrolplane.com/install-explained](https://agenticcontrolplane.com/install-explained).
+It has no dependencies and no install scripts. On macOS and Linux, options are passed to the installer unchanged, for example `--all`, `--only=claude-code,cursor` or `--local`. On Windows, `--all`, `--yes`, `-y`, `--only=` and `--update` are translated for the PowerShell installer, and other options, including `--local`, are refused. What the installer writes is described in the [repository README](https://github.com/agentic-control-plane/acp-install#what-the-installer-does) and, file by file, at [agenticcontrolplane.com/install-explained](https://agenticcontrolplane.com/install-explained).
 
 ```bash
 npx -y @agenticcontrolplane/install --version   # package and installer versions

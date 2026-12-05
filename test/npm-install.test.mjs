@@ -4,12 +4,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
-import { join, posix, win32 } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync, appendFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join, posix, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { build } from "../packages/install/build.mjs";
 import { main, MESSAGES } from "../packages/install/bin/acp-install.mjs";
 import { LOCAL_ON_WINDOWS } from "../packages/install/lib/windows-args.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = join(ROOT, "packages", "install", "bin", "acp-install.mjs");
+const VERSION = JSON.parse(readFileSync(join(ROOT, "packages", "install", "package.json"), "utf8")).version;
+
+// Default Windows locations when SystemRoot / ProgramFiles are unset.
+const WIN_PS = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const WIN_PWSH = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+// An exists() that also reports the given Windows paths as present.
+const withPaths = (...present) => (p) => present.includes(p) || existsSync(p);
 
 function pkgDir({ ps1 = true } = {}) {
   const src = mkdtempSync(join(tmpdir(), "acp-npm-src-"));
@@ -131,10 +143,43 @@ test("Node older than 18 exits 69 before anything else", async () => {
 test("--version prints the package and installer versions", async () => {
   const r = await runMain({ argv: ["--version"], platform: "linux", pkgDir: pkgDir() });
   assert.equal(r.code, 0);
-  assert.equal(r.out, "@agenticcontrolplane/install 0.1.0 (installer 2026-11-25)");
+  assert.equal(r.out, `@agenticcontrolplane/install ${VERSION} (installer 2026-11-25)`);
   const w = await runMain({ argv: ["--version"], platform: "win32", pkgDir: pkgDir() });
-  assert.equal(w.out, "@agenticcontrolplane/install 0.1.0 (installer 2026-11-24)");
+  assert.equal(w.out, `@agenticcontrolplane/install ${VERSION} (installer 2026-11-24)`);
 });
+
+test("the bin runs as a real process, directly and through a symlink", () => {
+  const home = mkdtempSync(join(tmpdir(), "acp-npm-home-"));
+  const link = join(home, "acp-install");
+  symlinkSync(BIN, link);
+  for (const entry of [BIN, link]) {
+    const r = spawnSync(process.execPath, [entry, "--version"], {
+      env: { PATH: process.env.PATH, HOME: home },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, new RegExp(`^@agenticcontrolplane/install ${VERSION.replace(/\./g, "\\.")} \\(installer [^)]+\\)\\n$`));
+  }
+});
+
+for (const [label, tamper] of [
+  ["the manifest has no entry for install.sh", (dir, m) => { delete m.files["install.sh"]; }],
+  ["the manifest entry has an empty sha256", (dir, m) => { m.files["install.sh"].sha256 = ""; }],
+  ["install.sh was deleted", (dir) => { unlinkSync(join(dir, "scripts", "install.sh")); }],
+]) {
+  test(`exit 70 and nothing spawned when ${label}`, async () => {
+    const dir = pkgDir();
+    const mpath = join(dir, "scripts", "manifest.json");
+    const m = JSON.parse(readFileSync(mpath, "utf8"));
+    tamper(dir, m);
+    writeFileSync(mpath, JSON.stringify(m));
+    const spawn = fakeSpawn();
+    const r = await runMain({ argv: [], platform: "linux", pkgDir: dir, spawn });
+    assert.equal(r.code, 70);
+    assert.equal(r.err, MESSAGES.integrity);
+    assert.equal(spawn.calls.length, 0);
+  });
+}
 
 test("--help prints usage and exits 0 without spawning", async () => {
   const spawn = fakeSpawn();
@@ -170,16 +215,22 @@ test("connect needs no bundled installer", async () => {
   assert.equal(spawn.calls.length, 1);
 });
 
-test("connect on win32 targets <home>\\.acp\\bin\\acp-connect.js", async () => {
-  // The win32 path cannot exist on this filesystem, so this checks the message
-  // and that nothing ran; the path itself is checked below.
+test("connect on win32 runs node on <home>\\.acp\\bin\\acp-connect.js", async () => {
   const home = "C:\\Users\\nobody-acp-test";
+  const script = "C:\\Users\\nobody-acp-test\\.acp\\bin\\acp-connect.js";
   const spawn = fakeSpawn();
-  const r = await runMain({ argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn });
-  assert.equal(r.code, 1);
-  assert.equal(r.err, MESSAGES.notInstalled);
-  assert.equal(spawn.calls.length, 0);
-  assert.equal(win32.join(home, ".acp", "bin", "acp-connect.js"), "C:\\Users\\nobody-acp-test\\.acp\\bin\\acp-connect.js");
+  const r = await runMain({
+    argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(script),
+  });
+  assert.equal(r.code, 0);
+  assert.equal(spawn.calls[0].cmd, process.execPath);
+  assert.deepEqual(spawn.calls[0].args, [script]);
+
+  const missing = fakeSpawn();
+  const r2 = await runMain({ argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn: missing });
+  assert.equal(r2.code, 1);
+  assert.equal(r2.err, MESSAGES.notInstalled);
+  assert.equal(missing.calls.length, 0);
 });
 
 test("connect with no acp-connect exits 1 with the exact message", async () => {
@@ -210,9 +261,9 @@ for (const [argv, mapped] of WIN_ROWS) {
   test(`win32 maps ${JSON.stringify(argv)} to ${JSON.stringify(mapped)}`, async () => {
     const dir = pkgDir();
     const spawn = fakeSpawn();
-    const r = await runMain({ argv, platform: "win32", pkgDir: dir, spawn });
+    const r = await runMain({ argv, platform: "win32", pkgDir: dir, spawn, exists: withPaths(WIN_PS) });
     assert.equal(r.code, 0);
-    assert.equal(spawn.calls[0].cmd, "powershell.exe");
+    assert.equal(spawn.calls[0].cmd, WIN_PS);
     assert.deepEqual(spawn.calls[0].args, [
       "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
       win32.join(dir, "scripts", "install.ps1"),
@@ -233,25 +284,61 @@ for (const flag of ["--local", "--no-login"]) {
   });
 }
 
-test("win32 unknown option exits 64", async () => {
+for (const [argv, message] of [
+  [["--bogus"], /^Unknown option on Windows: --bogus\./],
+  [["--only=-Update"], /^Invalid value for --only\.$/],
+  [["--only="], /^Invalid value for --only\.$/],
+  [["--agent=-x"], /^Invalid value for --agent\.$/],
+  [["--agent="], /^Invalid value for --agent\.$/],
+  [["--only=claude-code", "--only=cursor"], /^Give --only= once\.$/],
+]) {
+  test(`win32 ${JSON.stringify(argv)} exits 64 and spawns nothing`, async () => {
+    const spawn = fakeSpawn();
+    const r = await runMain({ argv, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS) });
+    assert.equal(r.code, 64);
+    assert.match(r.err, message);
+    assert.equal(spawn.calls.length, 0);
+  });
+}
+
+test("win32 uses SystemRoot and ProgramFiles for the absolute paths", async () => {
+  const ps = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const pwsh = "E:\\Apps\\PowerShell\\7\\pwsh.exe";
   const spawn = fakeSpawn();
-  const r = await runMain({ argv: ["--bogus"], platform: "win32", pkgDir: pkgDir(), spawn });
-  assert.equal(r.code, 64);
-  assert.equal(spawn.calls.length, 0);
+  const env = { SystemRoot: "D:\\Win", ProgramFiles: "E:\\Apps" };
+  await runMain({ argv: [], env, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(ps, pwsh) });
+  assert.deepEqual(spawn.calls.map((c) => c.cmd), [ps]);
+  const spawn2 = fakeSpawn();
+  await runMain({ argv: [], env: { windir: "D:\\Win" }, platform: "win32", pkgDir: pkgDir(), spawn: spawn2, exists: withPaths(ps) });
+  assert.deepEqual(spawn2.calls.map((c) => c.cmd), [ps]);
 });
 
-test("win32 falls back to pwsh when powershell.exe is missing", async () => {
-  const spawn = fakeSpawn({ code: 2, missing: ["powershell.exe"] });
-  const r = await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn });
+test("win32 falls back to pwsh.exe when powershell.exe is not there", async () => {
+  const spawn = fakeSpawn({ code: 2 });
+  const r = await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PWSH) });
   assert.equal(r.code, 2);
-  assert.deepEqual(spawn.calls.map((c) => c.cmd), ["powershell.exe", "pwsh"]);
+  assert.deepEqual(spawn.calls.map((c) => c.cmd), [WIN_PWSH]);
 });
 
-test("win32 with neither PowerShell exits 69", async () => {
-  const spawn = fakeSpawn({ missing: ["powershell.exe", "pwsh"] });
+test("win32 tries powershell.exe, then pwsh.exe, when the first fails to start", async () => {
+  const spawn = fakeSpawn({ code: 5, missing: [WIN_PS] });
+  const r = await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS, WIN_PWSH) });
+  assert.equal(r.code, 5);
+  assert.deepEqual(spawn.calls.map((c) => c.cmd), [WIN_PS, WIN_PWSH]);
+});
+
+test("win32 never spawns PowerShell by bare name", async () => {
+  const spawn = fakeSpawn();
+  await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS, WIN_PWSH) });
+  for (const c of spawn.calls) assert.ok(win32.isAbsolute(c.cmd), c.cmd);
+});
+
+test("win32 with neither PowerShell exits 69 and spawns nothing", async () => {
+  const spawn = fakeSpawn();
   const r = await runMain({ argv: [], platform: "win32", pkgDir: pkgDir(), spawn });
   assert.equal(r.code, 69);
   assert.equal(r.err, MESSAGES.noPowerShell);
+  assert.equal(spawn.calls.length, 0);
 });
 
 test("win32 with no bundled install.ps1 exits 69 with the PowerShell instruction", async () => {

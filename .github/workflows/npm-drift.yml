@@ -21,9 +21,14 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          if ! npm view @agenticcontrolplane/install version >/dev/null 2>&1; then
-            echo "::notice::@agenticcontrolplane/install is not on npm yet; nothing to compare."
-            exit 0
+          if ! view_out="$(npm view @agenticcontrolplane/install version 2>&1)"; then
+            if printf '%s\n' "$view_out" | grep -q 'E404'; then
+              echo "::notice::@agenticcontrolplane/install is not on npm yet; nothing to compare."
+              exit 0
+            fi
+            echo "::error::npm view failed:"
+            printf '%s\n' "$view_out"
+            exit 1
           fi
           npm pack @agenticcontrolplane/install@latest >/dev/null
           tar -xzf agenticcontrolplane-install-*.tgz
