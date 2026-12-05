@@ -1,0 +1,56 @@
+name: npm package drift check
+# Compares the installer bundled in the latest published
+# @agenticcontrolplane/install with the live installer checksums at
+# agenticcontrolplane.com. A failure means the npm package is behind the site:
+# resync the mirror and tag a release (see SYNC.md).
+on:
+  schedule:
+    # Daily at 07:43 UTC, after the install.sh sync check.
+    - cron: "43 7 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  compare-with-live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compare the published tarball with the live checksums
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          if ! view_out="$(npm view @agenticcontrolplane/install version 2>&1)"; then
+            if printf '%s\n' "$view_out" | grep -q 'E404'; then
+              echo "::notice::@agenticcontrolplane/install is not on npm yet; nothing to compare."
+              exit 0
+            fi
+            echo "::error::npm view failed:"
+            printf '%s\n' "$view_out"
+            exit 1
+          fi
+          npm pack @agenticcontrolplane/install@latest >/dev/null
+          tar -xzf agenticcontrolplane-install-*.tgz
+          manifest=package/scripts/manifest.json
+          test -f "$manifest" || { echo "::error::the published tarball has no scripts/manifest.json"; exit 1; }
+          fail=0
+          for f in $(node -p 'Object.keys(require(process.argv[1]).files).join(" ")' "$PWD/$manifest"); do
+            recorded="$(node -p 'require(process.argv[1]).files[process.argv[2]].sha256' "$PWD/$manifest" "$f")"
+            bundled="$(sha256sum "package/scripts/$f" | awk '{print $1}')"
+            live="$(curl -fsS "https://agenticcontrolplane.com/$f.sha256" | awk '{print $1}')"
+            if [ "$bundled" != "$recorded" ]; then
+              echo "::error::package/scripts/$f does not match its own manifest ($bundled vs $recorded)."
+              fail=1
+            elif [ -z "$live" ] || [ "$live" != "$recorded" ]; then
+              echo "::error::the published $f ($recorded) differs from https://agenticcontrolplane.com/$f.sha256 (${live:-empty}). Resync the mirror and tag a release."
+              fail=1
+            else
+              echo "$f matches the live checksum ($recorded)"
+            fi
+          done
+          if ! node -e 'process.exit(require(process.argv[1]).files["install.ps1"] ? 0 : 1)' "$PWD/$manifest" \
+             && curl -fsS -o /dev/null "https://agenticcontrolplane.com/install.ps1.sha256"; then
+            echo "::warning::the site serves install.ps1 but the published package does not bundle it yet."
+          fi
+          exit "$fail"
