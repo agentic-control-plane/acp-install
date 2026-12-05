@@ -56,6 +56,8 @@ set -e
 #      your workspace if a key is already on this machine. No paths, no
 #      file contents, no command output. Skipped in --local mode; opt
 #      out with ACP_NO_REPORT=1.
+#      The report also says whether a person, a coding agent or a script
+#      ran the installer, and which agent when it names itself.
 #
 # Usage:
 #   curl -sf https://agenticcontrolplane.com/install.sh | bash
@@ -106,6 +108,39 @@ for _a in "$@"; do case "$_a" in --local|--no-login) LOCAL_MODE=true ;; esac; do
 UPDATE_MODE=false
 for _a in "$@"; do case "$_a" in --update) UPDATE_MODE=true ;; esac; done
 
+# ── Who is running this ───────────────────────────────────────────────
+# Reported with the install outcome and the device-code request, so
+# installs run by a coding agent can be counted. Reporting only: nothing
+# here changes what the installer does.
+#   ran_by = agent   a coding agent's shell: one of the environment
+#                    markers below, or --agent / --agent=<name>
+#          = person  no marker, and a terminal is attached
+#          = script  no marker and no terminal (CI, a pipe, a wrapper)
+#   agent  = the agent's name when ran_by is agent, otherwise "none"
+#   via    = npx when the npm package started this script, else direct
+ACP_AGENT_SLUG=""
+_ACP_AGENT_FLAG=false
+for _a in "$@"; do case "$_a" in
+  --agent) _ACP_AGENT_FLAG=true ;;
+  --agent=*) _ACP_AGENT_FLAG=true
+             ACP_AGENT_SLUG="$(printf '%s' "${_a#--agent=}" | LC_ALL=C tr 'A-Z' 'a-z' 2>/dev/null | LC_ALL=C tr -cd 'a-z0-9-' 2>/dev/null | cut -c1-32)" ;;
+esac; done
+if [ "$ACP_AGENT_SLUG" = "antigravity" ]; then ACP_AGENT_SLUG="agy"; fi
+if [ "$ACP_AGENT_SLUG" = "none" ]; then ACP_AGENT_SLUG="other"; fi
+if [ -n "$ACP_AGENT_SLUG" ]; then ACP_RAN_BY="agent"
+elif [ "${CLAUDECODE:-}" = "1" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="claude-code"
+elif [ -n "${CODEX_THREAD_ID:-}" ] || [ "${CODEX_CI:-}" = "1" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="codex"
+elif [ "${OPENCODE:-}" = "1" ] || [ "${AI_AGENT:-}" = "opencode" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="opencode"
+elif [ "${QWEN_CODE:-}" = "1" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="qwen-code"
+elif [ "${GEMINI_CLI:-}" = "1" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="gemini-cli"
+elif [ "${ANTIGRAVITY_AGENT:-}" = "1" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="agy"
+elif [ "${AI_AGENT:-}" != "${AI_AGENT#claude-code}" ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="claude-code"
+elif [ "${AGENT:-}" = "1" ] || [ -n "${AI_AGENT:-}" ] || [ "$_ACP_AGENT_FLAG" = true ]; then ACP_RAN_BY="agent"; ACP_AGENT_SLUG="other"
+elif (: </dev/tty) 2>/dev/null; then ACP_RAN_BY="person"; ACP_AGENT_SLUG="none"
+else ACP_RAN_BY="script"; ACP_AGENT_SLUG="none"
+fi
+if [ "${ACP_INSTALL_VIA:-}" = "npx" ]; then ACP_VIA="npx"; else ACP_VIA="direct"; fi
+
 # ── Install outcome beacon (step 7 in the header) ─────────────────────
 # A failed install used to end on the user's machine with no trace on
 # ours; the first we heard of one was the user finding another channel
@@ -113,7 +148,7 @@ for _a in "$@"; do case "$_a" in --update) UPDATE_MODE=true ;; esac; done
 # it died in, and prints where to get help. Best-effort by construction:
 # 5s cap, stdin closed, every error swallowed — it can never change the
 # exit code or block the install.
-ACP_INSTALLER_REV="2026-11-08"
+ACP_INSTALLER_REV="2026-12-05"
 ACP_STEP="start"
 ACP_OUTCOME=""  # set before an intentional non-zero exit that is not a failure
 _ACP_FAIL_AT=""
@@ -137,7 +172,7 @@ _acp_report() {  # $1 = failed|completed, $2 = exit code; echoes "sent" on succe
   case "$key" in gsk_*) auth="Authorization: Bearer $key" ;; esac
   if curl -s -m 5 -o /dev/null -X POST "$API_BASE/install/report" \
       -H "Content-Type: application/json" ${auth:+-H "$auth"} \
-      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$_ACP_FAIL_AT\"$floor_field}" \
+      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$_ACP_FAIL_AT\",\"ran_by\":\"$ACP_RAN_BY\",\"agent\":\"$ACP_AGENT_SLUG\",\"via\":\"$ACP_VIA\"$floor_field}" \
       </dev/null >/dev/null 2>&1; then
     echo sent
   fi
@@ -4089,7 +4124,7 @@ DEVICE_INFO="$(node -e '
       const r = await fetch(API + "/device/code", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ client: process.argv[2] || "cli", platform: process.platform, installer: "sh" }),
+        body: JSON.stringify({ client: process.argv[2] || "cli", platform: process.platform, installer: "sh", ran_by: process.argv[3] || undefined, agent: process.argv[4] || undefined, via: process.argv[5] || undefined }),
       });
       if (!r.ok) process.exit(1);
       const d = await r.json();
@@ -4102,7 +4137,7 @@ DEVICE_INFO="$(node -e '
       ].join("\t"));
     } catch { process.exit(1); }
   })();
-' "$API_BASE" "$CLIENT_SLUG" 2>/dev/null || true)"
+' "$API_BASE" "$CLIENT_SLUG" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" 2>/dev/null || true)"
 
 USER_CODE="$(printf "%s" "$DEVICE_INFO" | cut -f1)"
 VERIFY_URL="$(printf "%s" "$DEVICE_INFO" | cut -f2)"
