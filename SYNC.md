@@ -29,4 +29,40 @@ gate existed (2026-08).
    ```
 3. `.github/workflows/install-sync-check.yml` fails the build if this repo's
    `install.sh` differs from the live canonical — on push, on PR, and daily —
-   so drift in either direction is caught, not discovered.
+   so drift in either direction is caught, not discovered. Once this repo
+   carries `install.ps1`, the same job checks it against
+   https://agenticcontrolplane.com/install.ps1, and it is resynced the same way.
+
+## The npm package
+
+`packages/install` is published to npm as `@agenticcontrolplane/install`
+(`npx -y @agenticcontrolplane/install`). The tarball bundles this repo's
+`install.sh` (and `install.ps1` when present) byte for byte, with a
+`scripts/manifest.json` of their sha256 that the package checks before running
+anything. The chain is canonical site → this mirror → npm tarball.
+
+To release:
+
+1. Resync the mirror (above) and let `install-sync-check.yml` pass.
+2. Bump `version` in `packages/install/package.json` and commit it to `main`.
+3. Tag that commit and push the tag:
+   ```bash
+   v="$(node -p 'require("./packages/install/package.json").version')"
+   git tag "install-v$v" && git push origin "install-v$v"
+   ```
+4. `.github/workflows/publish-install.yml` runs `node --test test/`, checks the
+   tag equals `install-v<version>`, checks each mirrored installer's sha256
+   against `https://agenticcontrolplane.com/<file>.sha256`, then runs
+   `npm publish --provenance --access public` through npm trusted publishing
+   (no npm token is stored in this repo).
+
+Tagging stays a manual step: an installer release is a critical path.
+
+`.github/workflows/npm-drift.yml` runs daily. It downloads the latest published
+tarball and fails when its bundled installer differs from the live checksums.
+That failure means the package is behind the site: resync and release.
+
+The first publish is manual, from a real terminal in `packages/install`
+(`npm publish --access public`). After it, set the package's trusted publisher
+on npmjs.com to repository `agentic-control-plane/acp-install`, workflow
+`publish-install.yml`.

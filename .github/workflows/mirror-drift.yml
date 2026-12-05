@@ -1,8 +1,8 @@
 name: Mirror drift check
-# This repo is the SOURCE OF TRUTH for install.sh; the script served at
-# agenticcontrolplane.com/install.sh is a mirror synced from here. Fail
-# loudly whenever the served script diverges from the repo, and run the
-# local decision-engine fixtures on every change.
+# install.sh in this repo is a MIRROR of the canonical script served at
+# agenticcontrolplane.com/install.sh (see SYNC.md). Fail loudly whenever the
+# served script and this copy diverge, and run the local decision-engine
+# fixtures on every change.
 on:
   push: { branches: [main] }
   pull_request: { branches: [main] }
