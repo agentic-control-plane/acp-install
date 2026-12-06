@@ -1,0 +1,32 @@
+{
+  "name": "@agenticcontrolplane/install",
+  "version": "0.1.0",
+  "description": "Runs the Agentic Control Plane installer, bundled and checksum-verified.",
+  "type": "module",
+  "bin": {
+    "acp-install": "bin/acp-install.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "prepack": "node build.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agentic-control-plane/acp-install.git",
+    "directory": "packages/install"
+  },
+  "homepage": "https://agenticcontrolplane.com",
+  "bugs": {
+    "url": "https://github.com/agentic-control-plane/acp-install/issues"
+  },
+  "license": "MIT"
+}

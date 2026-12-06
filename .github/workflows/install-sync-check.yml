@@ -5,16 +5,19 @@ name: install.sh sync check
 # agenticcontrolplane.com marketing repo, where harness launches land). This
 # repo's copy must match it byte-for-byte. This job fails if they drift — in
 # either direction — so a change on one side can't silently ship without the
-# other. See SYNC.md.
+# other. See SYNC.md. When this repo also carries install.ps1, it is checked
+# the same way against https://agenticcontrolplane.com/install.ps1.
 
 on:
   push:
     paths:
       - install.sh
+      - install.ps1
       - .github/workflows/install-sync-check.yml
   pull_request:
     paths:
       - install.sh
+      - install.ps1
   schedule:
     # Daily at 07:13 UTC — catches a marketing-side deploy that wasn't mirrored
     # here (off the :00 mark on purpose).
@@ -43,5 +46,25 @@ jobs:
             echo ""
             echo "  If the change originated HERE, land it in the marketing repo"
             echo "  first (that is the source of truth) and deploy, then resync."
+            exit 1
+          fi
+      - name: Diff repo install.ps1 against the live canonical
+        run: |
+          set -euo pipefail
+          if [ ! -f install.ps1 ]; then
+            echo "install.ps1 is not mirrored in this repo yet; skipping."
+            exit 0
+          fi
+          curl -fsS https://agenticcontrolplane.com/install.ps1 -o /tmp/live-install.ps1
+          if diff -u /tmp/live-install.ps1 install.ps1; then
+            echo "✓ install.ps1 matches the live canonical."
+          else
+            echo ""
+            echo "✗ DRIFT: this repo's install.ps1 differs from the live installer at"
+            echo "  https://agenticcontrolplane.com/install.ps1 (the canonical copy)."
+            echo ""
+            echo "  To resync this mirror from canonical:"
+            echo "    curl -fsS https://agenticcontrolplane.com/install.ps1 -o install.ps1"
+            echo "    git add install.ps1 && git commit -m 'sync install.ps1 from canonical'"
             exit 1
           fi
