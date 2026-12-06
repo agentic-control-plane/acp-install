@@ -24,7 +24,7 @@ It has no dependencies and no install scripts. On macOS and Linux, options are p
 
 ```bash
 npx -y @agenticcontrolplane/install --version   # package and installer versions
-npx -y @agenticcontrolplane/install connect     # runs ~/.acp/bin/acp-connect
+npx -y @agenticcontrolplane/install connect     # runs ~/.acp/bin/acp-connect (Windows: %USERPROFILE%\.acp\bin\acp-connect.cjs)
 ```
 
 Needs Node 18 or newer, and bash on macOS and Linux.

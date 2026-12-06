@@ -93,5 +93,5 @@ Before the first publish, also:
   npm trusted-publisher settings. The workflow's checks live in the workflow
   file of the tagged commit, so whoever can push a tag can change them.
 - Do not publish a version whose bundled installer does not yet write
-  `~/.acp/bin/acp-connect`. Otherwise `connect` tells a user who has ACP
+  `~/.acp/bin/acp-connect` (`acp-connect.cjs` on Windows). Otherwise `connect` tells a user who has ACP
   installed that it is not installed.

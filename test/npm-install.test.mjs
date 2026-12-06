@@ -215,16 +215,31 @@ test("connect needs no bundled installer", async () => {
   assert.equal(spawn.calls.length, 1);
 });
 
-test("connect on win32 runs node on <home>\\.acp\\bin\\acp-connect.js", async () => {
-  const home = "C:\\Users\\nobody-acp-test";
-  const script = "C:\\Users\\nobody-acp-test\\.acp\\bin\\acp-connect.js";
+const WIN_HOME = "C:\\Users\\nobody-acp-test";
+const WIN_CJS = "C:\\Users\\nobody-acp-test\\.acp\\bin\\acp-connect.cjs";
+const WIN_JS = "C:\\Users\\nobody-acp-test\\.acp\\bin\\acp-connect.js";
+
+test("connect on win32 runs node on <home>\\.acp\\bin\\acp-connect.cjs", async () => {
+  for (const present of [[WIN_CJS], [WIN_CJS, WIN_JS]]) {
+    const spawn = fakeSpawn();
+    const r = await runMain({
+      argv: ["connect"], env: { ACP_HOME: WIN_HOME }, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(...present),
+    });
+    assert.equal(r.code, 0);
+    assert.equal(spawn.calls.length, 1);
+    assert.equal(spawn.calls[0].cmd, process.execPath);
+    assert.deepEqual(spawn.calls[0].args, [WIN_CJS]);
+  }
+});
+
+test("connect on win32 falls back to acp-connect.js only when the .cjs file is absent", async () => {
+  const home = WIN_HOME;
   const spawn = fakeSpawn();
   const r = await runMain({
-    argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(script),
+    argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn, exists: withPaths(WIN_JS),
   });
   assert.equal(r.code, 0);
-  assert.equal(spawn.calls[0].cmd, process.execPath);
-  assert.deepEqual(spawn.calls[0].args, [script]);
+  assert.deepEqual(spawn.calls[0].args, [WIN_JS]);
 
   const missing = fakeSpawn();
   const r2 = await runMain({ argv: ["connect"], env: { ACP_HOME: home }, platform: "win32", pkgDir: pkgDir(), spawn: missing });

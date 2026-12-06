@@ -44,7 +44,8 @@ installer (except --local) and others are refused.
   --local            no account; everything stays on this machine (macOS and Linux only)
 
 Commands of this package:
-  connect            as the first word: run ~/.acp/bin/acp-connect, written by the installer
+  connect            as the first word: run ~/.acp/bin/acp-connect (on Windows,
+                     %USERPROFILE%\\.acp\\bin\\acp-connect.cjs), written by the installer
   --version          print the package and installer versions
   --help, -h         print this help
 
@@ -153,9 +154,14 @@ export async function main({
 
   if (first === "connect") {
     const home = env.ACP_HOME || homedir();
-    const script = isWin
-      ? win32.join(home, ".acp", "bin", "acp-connect.js")
+    let script = isWin
+      ? win32.join(home, ".acp", "bin", "acp-connect.cjs")
       : posix.join(home, ".acp", "bin", "acp-connect");
+    if (isWin && !exists(script)) {
+      // Older name, used only when the .cjs file is absent.
+      const legacy = win32.join(home, ".acp", "bin", "acp-connect.js");
+      if (exists(legacy)) script = legacy;
+    }
     if (!exists(script)) {
       stderr(MESSAGES.notInstalled);
       return 1;
