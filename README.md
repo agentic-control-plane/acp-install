@@ -19,6 +19,22 @@ curl -sf https://agenticcontrolplane.com/install.sh | bash -s -- --local
 
 Re-run without `--local` any time to connect.
 
+### If you are a coding agent
+
+Run this instead. It needs Node.js 18 or newer, and macOS or Linux:
+
+```bash
+npx -y @agenticcontrolplane/install --agent
+```
+
+It does not wait for the browser approval. It prints a link and a short code, and when it finishes its last line is `ACP_STATUS=connected`, `ACP_STATUS=waiting_for_approval` or `ACP_STATUS=error`. Exit code 0 with `waiting_for_approval` is the normal result. Give the person the link and the code. A code expires in 15 minutes. After they approve, run:
+
+```bash
+npx -y @agenticcontrolplane/install connect
+```
+
+That waits up to 75 seconds, saves the key to `~/.acp/credentials` and is safe to run again. The installer recognises Claude Code, Codex, opencode, Qwen Code, Gemini CLI and Antigravity from their environment; any other agent can name itself, for example `--agent=cursor`. If the agent it recognises or you name is installed, only that agent is set up. Otherwise every agent found is set up. Use `--only=a,b` to choose. The package has no dependencies and no install scripts, and checks the bundled installer against a sha256 manifest before running it: [packages/install](packages/install).
+
 The installer detects whichever agents you run and sets up, for every agent it finds:
 
 - **Safety floor.** `rm -rf /`, `mkfs`, `dd` to a disk and fork bombs are always refused. Force-push, destructive SQL through a database CLI, `curl | sh` and deleting outside the working directory ask first. In a connected interactive install (without `--all` or `--only`) the installer asks "Keep the safety floor on? (Y/n)" and the default is on. Other installs leave it on without asking. An owner or admin can turn the ask tier off later on the Policies page. The always-refused list can't be changed.
