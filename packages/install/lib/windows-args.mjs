@@ -29,6 +29,7 @@ export function mapWindowsArgs(argv) {
     else if (a.startsWith("--agent=")) {
       const v = a.slice("--agent=".length);
       if (!VALUE.test(v)) return usage("Invalid value for --agent.");
+      if (seen.has("-AgentName")) return usage("Give --agent= once.");
       add("-Agent");
       add("-AgentName", v);
     } else if (a === "--local" || a === "--no-login") return usage(LOCAL_ON_WINDOWS);

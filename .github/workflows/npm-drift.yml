@@ -34,6 +34,7 @@ jobs:
           tar -xzf agenticcontrolplane-install-*.tgz
           manifest=package/scripts/manifest.json
           test -f "$manifest" || { echo "::error::the published tarball has no scripts/manifest.json"; exit 1; }
+          node -e 'const f=require(process.argv[1]).files||{};if(!f["install.sh"]||!f["install.sh"].sha256){console.error("::error::the published manifest does not list install.sh");process.exit(1)}' "$PWD/$manifest"
           fail=0
           for f in $(node -p 'Object.keys(require(process.argv[1]).files).join(" ")' "$PWD/$manifest"); do
             recorded="$(node -p 'require(process.argv[1]).files[process.argv[2]].sha256' "$PWD/$manifest" "$f")"

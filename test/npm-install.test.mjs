@@ -10,7 +10,7 @@ import { dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { build } from "../packages/install/build.mjs";
-import { main, MESSAGES } from "../packages/install/bin/acp-install.mjs";
+import { main, MESSAGES } from "../packages/install/lib/main.mjs";
 import { LOCAL_ON_WINDOWS } from "../packages/install/lib/windows-args.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -306,6 +306,7 @@ for (const [argv, message] of [
   [["--agent=-x"], /^Invalid value for --agent\.$/],
   [["--agent="], /^Invalid value for --agent\.$/],
   [["--only=claude-code", "--only=cursor"], /^Give --only= once\.$/],
+  [["--agent=codex", "--agent=cursor"], /^Give --agent= once\.$/],
 ]) {
   test(`win32 ${JSON.stringify(argv)} exits 64 and spawns nothing`, async () => {
     const spawn = fakeSpawn();
@@ -375,6 +376,34 @@ test("--dry-run exits 64 and spawns nothing", async () => {
     assert.equal(r.err, "There is no dry run. Nothing was run.");
     assert.equal(spawn.calls.length, 0);
   }
+});
+
+test("other spellings of a dry run exit 64 and spawn nothing", async () => {
+  for (const flag of ["--dry-run=1", "--dryrun", "--DRY-RUN", "--check", "--plan=x"]) {
+    for (const platform of ["linux", "win32"]) {
+      const spawn = fakeSpawn();
+      const r = await runMain({ argv: ["--all", flag], platform, pkgDir: pkgDir(), spawn, exists: withPaths(WIN_PS) });
+      assert.equal(r.code, 64, `${flag} on ${platform}`);
+      assert.equal(spawn.calls.length, 0);
+    }
+  }
+});
+
+test("connect refuses a home that is not an absolute path and spawns nothing", async () => {
+  for (const [platform, home] of [["linux", "rel"], ["darwin", "./x"], ["win32", "rel"], ["win32", "..\\x"]]) {
+    const spawn = fakeSpawn();
+    const r = await runMain({ argv: ["connect"], env: { ACP_HOME: home }, platform, pkgDir: pkgDir(), spawn, exists: () => true });
+    assert.equal(r.code, 1, `${platform} ${home}`);
+    assert.equal(r.err, MESSAGES.notInstalled);
+    assert.equal(spawn.calls.length, 0);
+  }
+});
+
+test("the bin file always runs the command (no entry-point test to come out false)", () => {
+  const src = readFileSync(BIN, "utf8");
+  assert.match(src, /^#!\/usr\/bin\/env node\n/);
+  assert.match(src, /\nrunCli\(\);\n$/);
+  assert.doesNotMatch(src, /argv\[1\]|realpath|import\.meta\.url/);
 });
 
 test("win32 with neither PowerShell exits 69 and spawns nothing", async () => {
