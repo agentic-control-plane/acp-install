@@ -38,7 +38,7 @@ if (log) {
     ? ok("claude_code step completed (plugin or direct hook wiring reported)")
     : bad("no Claude Code success line in the log: claude_code step did not complete");
   // Pre-seeded key + no terminal = the "keeping the existing key" finish.
-  /keeping the existing key/.test(log) && /You're all set/.test(log)
+  /keeping the existing key/i.test(log) && /You're all set/.test(log)
     ? ok("finished on the existing-key path (no login attempted)")
     : bad("did not reach the existing-key finish (\"You're all set\")");
   // The pinned govern.mjs must land. A failed pinned fetch (e.g. native curl
