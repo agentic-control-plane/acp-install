@@ -3,7 +3,8 @@
 # no OTP, and a provenance attestation.
 # One-time setup on npmjs.com after the first manual publish:
 #   package → Settings → Trusted Publisher → GitHub Actions →
-#   repository agentic-control-plane/acp-install, workflow publish-install.yml
+#   repository agentic-control-plane/acp-install, workflow publish-install.yml,
+#   environment npm-publish
 name: publish install package
 on:
   push:
@@ -14,6 +15,9 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # A protected environment: the job waits for a required reviewer's approval.
+    # Name the same environment in the npm trusted-publisher settings.
+    environment: npm-publish
     steps:
       - uses: actions/checkout@v4
         with:

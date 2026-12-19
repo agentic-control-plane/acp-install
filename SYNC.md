@@ -84,7 +84,9 @@ If they are missing, stop: the build did not run.
 
 After it, set the package's trusted publisher
 on npmjs.com to repository `agentic-control-plane/acp-install`, workflow
-`publish-install.yml`.
+`publish-install.yml`, environment `npm-publish`. That environment (repo
+Settings → Environments) has a required reviewer, so every tagged release
+waits for an approval before it publishes.
 
 Before the first publish, also:
 
