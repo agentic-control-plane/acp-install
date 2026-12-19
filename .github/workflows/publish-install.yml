@@ -1,0 +1,57 @@
+# Publishes packages/install (@agenticcontrolplane/install) to npm when an
+# install-v* tag is pushed, via npm trusted publishing (GitHub OIDC): no token,
+# no OTP, and a provenance attestation.
+# One-time setup on npmjs.com after the first manual publish:
+#   package → Settings → Trusted Publisher → GitHub Actions →
+#   repository agentic-control-plane/acp-install, workflow publish-install.yml
+name: publish install package
+on:
+  push:
+    tags: ["install-v*"]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: tagged commit is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Publish only from main."
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@11
+      - run: node --test "test/*.test.mjs"
+      - name: tag matches packages/install/package.json
+        run: test "install-v$(node -p 'require("./packages/install/package.json").version')" = "$GITHUB_REF_NAME"
+      - name: mirror files match the live installer checksums
+        run: |
+          set -euo pipefail
+          # install.sh must be present. install.ps1 is bundled only once the
+          # mirror carries it, and is then checked the same way.
+          test -f install.sh || { echo "::error::install.sh is missing from the mirror"; exit 1; }
+          for f in install.sh install.ps1; do
+            if [ ! -f "$f" ]; then
+              echo "::notice::$f is not in the mirror; this release will not include it."
+              continue
+            fi
+            want="$(curl -fsS "https://agenticcontrolplane.com/$f.sha256" | awk '{print $1}')"
+            have="$(sha256sum "$f" | awk '{print $1}')"
+            if [ -z "$want" ] || [ "$want" != "$have" ]; then
+              echo "::error::$f in this repo ($have) does not match https://agenticcontrolplane.com/$f.sha256 (${want:-empty}). Resync the mirror first (see SYNC.md)."
+              exit 1
+            fi
+            echo "$f matches the live checksum ($have)"
+          done
+      - name: publish
+        working-directory: packages/install
+        run: npm publish --provenance --access public

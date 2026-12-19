@@ -60,7 +60,7 @@ The installer is idempotent. Running it again upgrades existing entries in place
 - **Read it first:** `curl -sf https://agenticcontrolplane.com/install.sh | less`
 - **History:** every change is in this repo.
 
-This repo is the canonical source of `install.sh`. The copy served at `agenticcontrolplane.com/install.sh` (and any copy in the marketing-site repo) is a mirror, synced from here and never hand-edited. If the served script ever differs from the one here, that's a bug. The daily [mirror-drift check](.github/workflows/mirror-drift.yml) fails until they match.
+`install.sh` in this repo is a byte-for-byte mirror of the canonical copy served at `agenticcontrolplane.com/install.sh`. It is synced from there and never hand-edited here; [SYNC.md](SYNC.md) has the steps. If the two ever differ, that's a bug. The daily [sync check](.github/workflows/install-sync-check.yml) fails until they match.
 
 ## What it will not do
 
