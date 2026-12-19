@@ -58,6 +58,13 @@ set -e
 #      out with ACP_NO_REPORT=1.
 #      The report also says whether a person, a coding agent or a script
 #      ran the installer, and which agent when it names itself.
+#      It also carries the Node.js version, whether Node.js reached ACP,
+#      and, when the sign-in request failed, a short reason code (an HTTP
+#      status or a network error code; never an address or a key).
+#
+# Needs Node.js 18 or newer: the hook runs on it. The installer checks
+# before it asks or writes anything, and stops (exit 1) when Node.js is
+# missing or older, saying what to install.
 #
 # Usage:
 #   curl -sf https://agenticcontrolplane.com/install.sh | bash
@@ -66,6 +73,23 @@ set -e
 #     … | bash -s -- --all
 #     … | bash -s -- --only=claude-code,cursor
 #   With no terminal to ask on, the default is everything detected.
+#   Run by a coding agent, or with no terminal, the installer asks nothing
+#   and does not wait for the browser approval: it prints the link and the
+#   code and exits, and `node ~/.acp/bin/acp-connect` saves the key once
+#   the person has approved. An agent the installer can name sets up only
+#   its own tool. Add --wait (or ACP_INSTALL_WAIT=1) to wait as a terminal
+#   run does.
+#   Exit codes of a run that does not wait: 0 when a key is already here,
+#   or when an agent ran it and the approval is waiting for the person;
+#   2 when a script ran it and there is no key yet (the same code a waiting
+#   run ends with when it gets no key); 1 when an agent ran it and the
+#   approval could not be started. The last line printed on stdout is
+#   ACP_STATUS=connected, waiting_for_approval or error.
+#   Exit codes of a run that waits:
+#     0  key saved and checked
+#     1  the install stopped before it finished
+#     2  finished, but no key was saved
+#     3  key saved, but Node.js on this machine cannot reach ACP — not protected yet
 #
 # Undo:
 #   acp-uninstall        (removes every file listed below)
@@ -110,8 +134,8 @@ for _a in "$@"; do case "$_a" in --update) UPDATE_MODE=true ;; esac; done
 
 # ── Who is running this ───────────────────────────────────────────────
 # Reported with the install outcome and the device-code request, so
-# installs run by a coding agent can be counted. Reporting only: nothing
-# here changes what the installer does.
+# installs run by a coding agent can be counted. ran_by also decides
+# whether the installer waits for the approval (the next block).
 #   ran_by = agent   a coding agent's shell: one of the environment
 #                    markers below, or --agent / --agent=<name>
 #          = person  no marker, and a terminal is attached
@@ -141,6 +165,55 @@ else ACP_RAN_BY="script"; ACP_AGENT_SLUG="none"
 fi
 if [ "${ACP_INSTALL_VIA:-}" = "npx" ]; then ACP_VIA="npx"; else ACP_VIA="direct"; fi
 
+# ── Wait for the approval, or hand it over and stop ───────────────────
+# A person at a terminal gets the interactive flow: the questions, then a
+# wait of up to 300 seconds for the browser approval. Anything else (a
+# coding agent's shell, CI, a pipe) asks nothing and does not wait: most
+# of those show no output until the command exits. It writes the hooks,
+# prints the approval link and the code, and exits; the person approves,
+# and acp-connect saves the key. --wait or ACP_INSTALL_WAIT=1 brings the
+# waiting flow back anywhere.
+ACP_WAIT=false
+for _a in "$@"; do case "$_a" in --wait) ACP_WAIT=true ;; esac; done
+if [ "${ACP_INSTALL_WAIT:-}" = "1" ]; then ACP_WAIT=true; fi
+if [ "$ACP_RAN_BY" != person ] && [ "$ACP_WAIT" != true ]; then ACP_NONBLOCK=true; else ACP_NONBLOCK=false; fi
+# acp-connect talks only to https on agenticcontrolplane.com or a subdomain
+# of it, or to this machine (127.0.0.1 or localhost). With any other
+# address the second command could not finish the approval, so the run
+# waits for it here instead. Host and port are compared exactly:
+# https://agenticcontrolplane.com.example.org is not accepted. Only ever
+# called from an `if`.
+_acp_base_accepted() {
+  local _scheme _host _port
+  case "$1" in
+    https://*) _scheme=https; _host="${1#https://}" ;;
+    http://*) _scheme=http; _host="${1#http://}" ;;
+    *) return 1 ;;
+  esac
+  _host="${_host%%[/?#]*}"
+  case "$_host" in
+    *:*) _port="${_host##*:}"; _host="${_host%:*}"
+         case "$_port" in ''|*[!0-9]*) return 1 ;; esac ;;
+  esac
+  case "$_host" in ''|*[!a-z0-9.-]*) return 1 ;; esac
+  case "$_host" in
+    127.0.0.1|localhost) return 0 ;;
+    agenticcontrolplane.com|*.agenticcontrolplane.com) if [ "$_scheme" = https ]; then return 0; fi ;;
+  esac
+  return 1
+}
+if [ "$ACP_NONBLOCK" = true ] && [ "$LOCAL_MODE" = false ] && [ "$UPDATE_MODE" = false ]; then
+  if ! _acp_base_accepted "$API_BASE"; then
+    ACP_NONBLOCK=false
+    echo "  This ACP address is not one the connect command accepts, so the installer waits for the approval here."
+  fi
+fi
+# caller = an agent the installer can name sets up only its own tool.
+# all    = every tool found, whoever runs it.
+ACP_AGENT_SCOPE="caller"
+# Outcome reported when the run stops before a key exists.
+ACP_PENDING_OUTCOME="pending"
+
 # ── Install outcome beacon (step 7 in the header) ─────────────────────
 # A failed install used to end on the user's machine with no trace on
 # ours; the first we heard of one was the user finding another channel
@@ -148,11 +221,26 @@ if [ "${ACP_INSTALL_VIA:-}" = "npx" ]; then ACP_VIA="npx"; else ACP_VIA="direct"
 # it died in, and prints where to get help. Best-effort by construction:
 # 5s cap, stdin closed, every error swallowed — it can never change the
 # exit code or block the install.
-ACP_INSTALLER_REV="2026-12-05"
+ACP_INSTALLER_REV="2026-12-14"
 ACP_STEP="start"
 ACP_OUTCOME=""  # set before an intentional non-zero exit that is not a failure
 _ACP_FAIL_AT=""
 _ACP_REPORTED=false
+# Short facts for the report's `detail` field, as key=value joined by ';'
+# (for example node=v20.11.0;dc=http_429). A value is cut down to letters,
+# digits and _ . + - and to 40 characters, so a note can never hold an
+# address, a path or a key. Setting a key again replaces its value.
+_ACP_NOTES=""
+_acp_note() {  # $1 = key, $2 = value
+  local k v kv out="" IFS=';'
+  k="$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9_')"
+  v="$(printf '%s' "$2" | LC_ALL=C tr -cd 'A-Za-z0-9_.+-' | cut -c1-40)"
+  if [ -z "$k" ]; then return 0; fi
+  for kv in $_ACP_NOTES; do
+    case "$kv" in "$k="*) ;; *) out="${out:+$out;}$kv" ;; esac
+  done
+  _ACP_NOTES="${out:+$out;}$k=$v"
+}
 # Safety floor answer (step 1c). The env value is only a request, read once
 # here; ACP_FLOOR itself is set to on|off by the floor step only when a
 # person typed an answer, and stays empty otherwise (no tty, --all/--only,
@@ -165,14 +253,15 @@ _acp_report() {  # $1 = failed|completed, $2 = exit code; echoes "sent" on succe
   [ "${ACP_NO_REPORT:-}" = "1" ] && return 0
   command -v curl >/dev/null 2>&1 || return 0
   _ACP_REPORTED=true
-  local harnesses key auth="" floor_field=""
+  local harnesses key auth="" floor_field="" detail="$_ACP_FAIL_AT"
+  if [ -n "$_ACP_NOTES" ]; then detail="$(printf '%s' "${detail:+$detail;}$_ACP_NOTES" | cut -c1-200)"; fi
   case "$ACP_FLOOR" in on|off) floor_field=",\"floor\":\"$ACP_FLOOR\"" ;; esac
   harnesses="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/g; s/ /-/g')"
   key="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
   case "$key" in gsk_*) auth="Authorization: Bearer $key" ;; esac
   if curl -s -m 5 -o /dev/null -X POST "$API_BASE/install/report" \
       -H "Content-Type: application/json" ${auth:+-H "$auth"} \
-      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$_ACP_FAIL_AT\",\"ran_by\":\"$ACP_RAN_BY\",\"agent\":\"$ACP_AGENT_SLUG\",\"via\":\"$ACP_VIA\"$floor_field}" \
+      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$detail\",\"ran_by\":\"$ACP_RAN_BY\",\"agent\":\"$ACP_AGENT_SLUG\",\"via\":\"$ACP_VIA\"$floor_field}" \
       </dev/null >/dev/null 2>&1; then
     echo sent
   fi
@@ -190,8 +279,9 @@ _acp_on_exit() {
   sent="$(_acp_report "$outcome" "$code")"
   [ "$outcome" = aborted ] && return 0
   echo "" >&2
-  # exit 2 = finished without a key; that banner already said so.
-  [ "$code" -ne 2 ] && [ "$outcome" = failed ] && echo "  Install did not finish (step: $ACP_STEP, exit $code)." >&2
+  # exit 2 = finished without a key, exit 3 = key saved but Node.js cannot
+  # reach ACP; the run already said so in both cases.
+  [ "$code" -ne 2 ] && [ "$code" -ne 3 ] && [ "$outcome" = failed ] && echo "  Install did not finish (step: $ACP_STEP, exit $code)." >&2
   [ "$sent" = sent ] && [ "$outcome" = failed ] && echo "  A report (step and exit code only, no file contents or paths) was sent to ACP so we can look into it." >&2
   echo "  Get help: support@agenticcontrolplane.com · https://github.com/agentic-control-plane/acp-install/issues" >&2
   echo "" >&2
@@ -257,6 +347,63 @@ _acp_np() {
   if [ "$_ACP_WINPATHS" = true ]; then cygpath -w "$1" 2>/dev/null || printf '%s' "$1"
   else printf '%s' "$1"
   fi
+}
+
+# POST the JSON on stdin; prints the response body, a newline, then the HTTP
+# status (000 when there was no response). Sets _ACP_CURL_RC to curl's exit
+# code. Never fails: the caller reads the status. curl is used for the
+# sign-in requests because it honours HTTPS_PROXY and the certificates this
+# system trusts, as the key check and the report already do. Nothing secret
+# is ever an argument: the body arrives on stdin.
+_ACP_CURL_RC=0
+_acp_post_json() {  # $1 = url, $2 = timeout seconds
+  _ACP_CURL_RC=0
+  curl -sS -m "$2" -X POST -H 'content-type: application/json' --data-binary @- -o - -w '\n%{http_code}' "$1" 2>/dev/null || _ACP_CURL_RC=$?
+  return 0
+}
+
+# Can Node.js on this machine reach ACP? The hook runs on Node.js, which
+# does not use the proxy or the system certificates that curl uses, so a
+# key that curl fetched and checked says nothing about the hook. Prints
+# `ok` (any HTTP answer counts) or a short error code.
+_acp_node_probe() {
+  node -e '
+    const url = process.argv[1];
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 8000);
+    const clean = (s) => String(s || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 40);
+    fetch(url, { signal: ctl.signal }).then(() => { clearTimeout(t); process.stdout.write("ok"); process.exit(0); }, (e) => {
+      clearTimeout(t);
+      const c = e && e.cause;
+      let code = clean((c && (c.code || c.name)) || (e && (e.code || e.name)) || "error") || "error";
+      if (code === "AbortError") code = "TIMEOUT";
+      process.stdout.write(code);
+    });
+  ' "$API_BASE/" 2>/dev/null
+}
+# Runs the probe once, keeps the result in ACP_NODE_NET and in the report.
+ACP_NODE_NET=""
+ACP_NODE_UNREACHABLE=false
+ACP_IT_PAGE="$SITE_BASE/docs/corporate-networks"
+_acp_node_reach() {
+  ACP_NODE_NET="$(_acp_node_probe || true)"
+  ACP_NODE_NET="$(printf '%s' "$ACP_NODE_NET" | LC_ALL=C tr -cd 'A-Za-z0-9_' | cut -c1-40)"
+  if [ -z "$ACP_NODE_NET" ]; then ACP_NODE_NET="no_output"; fi
+  _acp_note node_net "$ACP_NODE_NET"
+}
+_acp_node_reason() {  # $1 = probe result
+  case "$1" in
+    UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|CERT_UNTRUSTED)
+      printf '%s' "it does not trust the certificate this network presents: $1" ;;
+    TIMEOUT) printf '%s' "the connection timed out" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+_acp_node_warn() {  # $1 = the second line
+  echo "  ${C_RED}!  This machine isn't protected yet: Node.js can't reach ACP ($(_acp_node_reason "$ACP_NODE_NET")).${C_RESET}"
+  echo "$1"
+  echo "     runs on Node.js, which does not use your proxy or system certificate settings."
+  echo "     What to do, and what to send your IT team: $ACP_IT_PAGE"
 }
 
 # sha256 of a file on stdout; empty (and nonzero) when no tool is available.
@@ -450,6 +597,48 @@ for _vsx in "$HOME/.vscode/extensions" "$HOME/.vscode-insiders/extensions" "$HOM
   if ls -d "$_vsx"/github.copilot-chat-* > /dev/null 2>&1; then HAS_COPILOT=true; fi
 done
 
+# ── Node.js: the hook runs on it ──────────────────────────────────────
+# Checked before anything is asked or written. The hook needs Node.js 18
+# or newer; without it a sign-in would save a key on a machine whose tools
+# still send nothing to ACP. The version goes into the install report.
+if [ "$LOCAL_MODE" = false ]; then
+  _node_ver=""
+  _node_stop=""
+  if command -v node > /dev/null 2>&1; then
+    _node_ver="$(node --version 2>/dev/null || true)"
+    _acp_note node "$_node_ver"
+    _node_major="$(printf '%s' "$_node_ver" | sed -n 's/^v\([0-9][0-9]*\)\..*$/\1/p' | cut -c1-4)"
+    if [ -n "$_node_major" ] && [ "$((10#$_node_major))" -lt 18 ]; then _node_stop="node_too_old"; fi
+  else
+    _acp_note node none
+    _node_stop="node_missing"
+  fi
+  if [ -n "$_node_stop" ] && [ "$UPDATE_MODE" = false ]; then
+    ACP_STEP="$_node_stop"
+    echo ""
+    if [ "$_node_stop" = node_missing ]; then
+      echo "  ${C_RED}!  ACP needs Node.js 18 or newer, and this machine has none.${C_RESET}"
+    else
+      echo "  ${C_RED}!  ACP needs Node.js 18 or newer, and this machine has $(printf '%s' "$_node_ver" | LC_ALL=C tr -cd 'A-Za-z0-9.+-' | cut -c1-20).${C_RESET}"
+    fi
+    echo "     The ACP hook runs on Node.js. Nothing was installed and nothing was changed."
+    echo "     Get Node.js from https://nodejs.org/en/download (a system package can be"
+    echo "     older than 18), check it with: node --version"
+    echo "     Then run the installer again."
+    echo ""
+    # A missing requirement, not a broken install.
+    ACP_OUTCOME="unsupported"
+    if [ "$ACP_NONBLOCK" = true ]; then
+      if [ "$ACP_RAN_BY" = script ]; then _nb_exit=2; else _nb_exit=1; fi
+      _acp_report unsupported "$_nb_exit" >/dev/null
+      _ACP_REPORTED=true
+      echo "ACP_STATUS=error"
+      exit "$_nb_exit"
+    fi
+    exit 1
+  fi
+fi
+
 # ── Consent: what we found, and what you actually want governed ────────
 ACP_STEP="consent"
 #
@@ -577,6 +766,34 @@ _parse_pick() {
   done
 }
 
+# An agent run that does not wait sets up only the tool that ran it, when
+# that tool is one of the tools found here. On a match this sets
+# ACP_CALLER_NAME and returns 0. Only ever called from an `if`.
+ACP_CALLER_NAME=""
+ACP_SKIPPED_NAMES=""
+ACP_SKIPPED_SLUGS=""
+_acp_caller_only() {
+  local _ci
+  if [ "$ACP_NONBLOCK" != true ] || [ "$ACP_RAN_BY" != agent ] || [ "$ACP_AGENT_SCOPE" != caller ]; then return 1; fi
+  for _ci in "${!HARNESS_SLUG[@]}"; do
+    if [ "${HARNESS_SLUG[$_ci]}" = "$ACP_AGENT_SLUG" ]; then ACP_CALLER_NAME="${HARNESS_NAME[$_ci]}"; return 0; fi
+  done
+  return 1
+}
+# The command that runs this installer again, in the form this run came in.
+_acp_install_cmd() {
+  if [ "$ACP_VIA" = npx ]; then printf '%s' "npx -y @agenticcontrolplane/install"
+  else printf '%s' "curl -sf https://agenticcontrolplane.com/install.sh | bash -s --"
+  fi
+  if [ "$LOCAL_MODE" = true ]; then printf '%s' " --local"; fi
+}
+# Printed only when the installer itself narrowed the choice.
+_acp_also_found() {
+  if [ -n "$ACP_SKIPPED_NAMES" ]; then
+    echo "  Also found, not set up: $ACP_SKIPPED_NAMES. Add them: $(_acp_install_cmd) --only=$ACP_SKIPPED_SLUGS"
+  fi
+}
+
 if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
   echo ""
   echo "  Agentic Control Plane"
@@ -618,7 +835,16 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
     echo "  Governing all of them."
   elif [ -n "$ACP_ONLY" ]; then
     _parse_pick "$ACP_ONLY"
-  elif [ -r /dev/tty ]; then
+  elif _acp_caller_only; then
+    SELECTED=" $ACP_AGENT_SLUG"
+    for _ci in "${!HARNESS_SLUG[@]}"; do
+      if [ "${HARNESS_SLUG[$_ci]}" != "$ACP_AGENT_SLUG" ]; then
+        ACP_SKIPPED_NAMES="${ACP_SKIPPED_NAMES:+$ACP_SKIPPED_NAMES, }${HARNESS_NAME[$_ci]}"
+        ACP_SKIPPED_SLUGS="${ACP_SKIPPED_SLUGS:+$ACP_SKIPPED_SLUGS,}${HARNESS_SLUG[$_ci]}"
+      fi
+    done
+    echo "  Setting up $ACP_CALLER_NAME only, because it ran this install."
+  elif [ "$ACP_NONBLOCK" != true ] && [ -r /dev/tty ]; then
     printf "  Which should ACP govern? [Enter = all · 1,3 = pick · n = none]: "
     _reply=""
     read -r _reply < /dev/tty || _reply=""
@@ -634,14 +860,24 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
     esac
   else
     _select_all
+    if [ "$ACP_NONBLOCK" = true ] && [ "$ACP_RAN_BY" = agent ] && [ "$ACP_AGENT_SLUG" != other ] && [ "$ACP_AGENT_SCOPE" = caller ]; then
+    echo "  Could not match $ACP_AGENT_SLUG to a tool found here, so every tool found is set up. To narrow it: $(_acp_install_cmd) --only=$(printf '%s' "${SELECTED# }" | tr ' ' ',')"
+    else
     echo "  ${C_DIM}No terminal to ask on — governing all of the above. Narrow it with"
     echo "  --only=<names>, or remove everything later with acp-uninstall.${C_RESET}"
+    fi
   fi
 
   if [ -z "$SELECTED" ]; then
     echo "  Nothing selected, so nothing was written to this machine."
     echo "  Re-run and pick by number, or: --only=claude-code"
     echo ""
+    if [ "$ACP_NONBLOCK" = true ]; then
+      echo "ACP_STATUS=error"
+      _ACP_REPORTED=true
+      if [ "$ACP_RAN_BY" = script ]; then exit 2; fi
+      exit 1
+    fi
     exit 0
   fi
 
@@ -663,7 +899,7 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
     echo "  Safety floor: rm -rf /, mkfs and fork bombs are always refused; force-push, destructive SQL, curl|sh and deletes outside the working directory ask first, in every harness above. (on)"
   else
     echo "  Safety floor: on. Force-push, destructive SQL and curl|sh wait for a person in every harness above."
-    if ( : </dev/tty ) 2>/dev/null; then
+    if [ "$ACP_NONBLOCK" != true ] && ( : </dev/tty ) 2>/dev/null; then
       _floor_reply=""
       if [ "$_ACP_FLOOR_ENV" = off ]; then
         printf "  Turn the safety floor off for this workspace? (y/N) "
@@ -1048,6 +1284,13 @@ if [ "$HAS_CLAUDE" = false ] && [ "$HAS_CURSOR" = false ] && [ "$HAS_CODEX" = fa
   echo ""
   echo "  Install one first, then re-run this script."
   ACP_OUTCOME="unsupported"
+  if [ "$ACP_NONBLOCK" = true ]; then
+    if [ "$ACP_RAN_BY" = script ]; then _nb_exit=2; else _nb_exit=1; fi
+    _acp_report unsupported "$_nb_exit" >/dev/null
+    _ACP_REPORTED=true
+    echo "ACP_STATUS=error"
+    exit "$_nb_exit"
+  fi
   exit 1
 fi
 
@@ -2560,6 +2803,288 @@ async function call(url, init = {}) {
 ACPCLI
   chmod +x "$CONFIG_DIR/bin/acp"
 
+  # acp-connect — finishes sign-in on this machine. Once the code has been
+  # approved in the browser it collects the workspace key and saves it to
+  # ~/.acp/credentials (0600). With no code waiting, or an expired one, it
+  # asks for a new code, prints it and exits; it never waits on a code it
+  # has only just shown. Run by absolute path (node ~/.acp/bin/acp-connect),
+  # so it works before a new shell has picked up the PATH line. Node
+  # built-ins and fetch only. The device code stays in a 0600 file beside
+  # the credentials: never printed, never on a command line.
+  cat > "$CONFIG_DIR/bin/acp-connect" << 'ACPCONNECT'
+#!/usr/bin/env node
+// acp-connect: finish connecting this machine to ACP after the approval in
+// the browser. Safe to run again at any time.
+//
+//   exit 0  connected                  3  still waiting for approval
+//        4  a new code was printed     1  ACP could not be reached
+//   The last line of output is always ACP_STATUS=<state>.
+//   ACP_CONNECT_WAIT=<seconds>  how long to wait for the approval
+//                               (default 75, at most 80)
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const ACP_DIR = path.resolve(__dirname, "..");
+const CREDS = path.join(ACP_DIR, "credentials");
+const PENDING = path.join(ACP_DIR, "pending-device.json");
+const PROD = "https://api.agenticcontrolplane.com";
+// The token request gets the longest limit: the server uses up the approval
+// before it answers, so giving up early could lose an approved key. With the
+// default wait the whole command still ends inside two minutes.
+const CODE_TIMEOUT_MS = 10000;
+const TOKEN_TIMEOUT_MS = 30000;
+const AFTER_TIMEOUT_MS = 5000;
+const CMD = process.env.ACP_INSTALL_VIA === "npx"
+  ? "npx -y @agenticcontrolplane/install connect"
+  : `node "${__filename}"`;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Text from the server or the pending file, before it is printed or sent
+// on: a string, bounded length, no control characters and no characters
+// that break a line or reorder the text around them.
+const clean = (v, max) => Array.from(typeof v === "string" ? v : "").filter((c) => { const n = c.codePointAt(0); return !(n < 32 || (n >= 127 && n <= 159) || n === 0x200e || n === 0x200f || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069)); }).join("").slice(0, max);
+const isUserCode = (v) => typeof v === "string" && /^[A-Z0-9-]{4,16}$/.test(v);
+// An address is shown only when it is a web address.
+function webAddress(v) {
+  try { const u = new URL(v); return u.protocol === "http:" || u.protocol === "https:" ? v : ""; } catch { return ""; }
+}
+
+function finish(code, status, lines) {
+  process.stdout.write(lines.concat(`ACP_STATUS=${status}`).join("\n") + "\n", () => process.exit(code));
+}
+function unreachable() {
+  finish(1, "error", ["Could not reach ACP. Your tools work as before.", `Try again:  ${CMD}`]);
+}
+function failed(why) {
+  finish(1, "error", [why]);
+}
+
+// The same rule the hook applies to its own base: https on
+// agenticcontrolplane.com or a subdomain of it, or this machine (127.0.0.1
+// or localhost). The hostname is compared exactly, so
+// http://127.0.0.1.example.com is refused.
+function checkBase(v) {
+  let u;
+  try { u = new URL(v); } catch { return ""; }
+  const h = u.hostname;
+  const local = (u.protocol === "http:" || u.protocol === "https:") && (h === "127.0.0.1" || h === "localhost");
+  const acp = u.protocol === "https:" && (h === "agenticcontrolplane.com" || h.endsWith(".agenticcontrolplane.com"));
+  if (!local && !acp) return "";
+  if (u.username || u.password) return "";
+  return u.origin + u.pathname.replace(/\/+$/, "");
+}
+
+// Who is running this, with the same markers and order as the installer.
+function whoRan() {
+  const e = process.env;
+  const ai = e.AI_AGENT || "";
+  const agent = (name) => ({ ran_by: "agent", agent: name });
+  if (e.CLAUDECODE === "1") return agent("claude-code");
+  if (e.CODEX_THREAD_ID || e.CODEX_CI === "1") return agent("codex");
+  if (e.OPENCODE === "1" || ai === "opencode") return agent("opencode");
+  if (e.QWEN_CODE === "1") return agent("qwen-code");
+  if (e.GEMINI_CLI === "1") return agent("gemini-cli");
+  if (e.ANTIGRAVITY_AGENT === "1") return agent("agy");
+  if (ai.startsWith("claude-code")) return agent("claude-code");
+  if (e.AGENT === "1" || ai) return agent("other");
+  try { fs.closeSync(fs.openSync("/dev/tty", "r")); return { ran_by: "person", agent: "none" }; } catch {}
+  return { ran_by: "script", agent: "none" };
+}
+
+function waitSeconds() {
+  const raw = process.env.ACP_CONNECT_WAIT;
+  const n = Number(raw);
+  return raw && Number.isFinite(n) ? Math.min(80, Math.max(0, n)) : 75;
+}
+
+function readKey() {
+  try { return fs.readFileSync(CREDS, "utf8").trim(); } catch { return ""; }
+}
+function alreadyConnected() {
+  try { fs.unlinkSync(PENDING); } catch {}
+  finish(0, "connected", ["ACP is already connected on this machine."]);
+}
+
+function readPending() {
+  let p;
+  try { p = JSON.parse(fs.readFileSync(PENDING, "utf8")); } catch { return null; }
+  if (!p || typeof p !== "object") return null;
+  if (typeof p.device_code !== "string" || !p.device_code) return null;
+  if (!isUserCode(p.user_code)) return null;
+  if (!webAddress(clean(p.verification_uri_complete, 500))) return null;
+  if (!Number.isFinite(p.expires_at_ms)) return null;
+  return p;
+}
+
+// Created 0600, so the contents are never in a file anyone else can read.
+function writePrivate(file, text) {
+  try { fs.unlinkSync(file); } catch {}
+  fs.writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+  try { fs.chmodSync(file, 0o600); } catch {}
+}
+
+// A redirect is an error: following one would send the body, which can
+// hold the device code, to another address.
+async function post(url, body, ms, key) {
+  const headers = { "content-type": "application/json" };
+  if (key) headers.Authorization = `Bearer ${key}`;
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(ms) });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  return { ok: res.ok, status: res.status, data: data && typeof data === "object" ? data : {} };
+}
+
+function expiresIn(atMs) {
+  const n = Math.max(1, Math.ceil((atMs - Date.now()) / 60000));
+  return `${n} ${n === 1 ? "minute" : "minutes"}`;
+}
+const installerOf = (p) => clean(p && p.installer, 16) || (process.platform === "win32" ? "ps1" : "sh");
+
+// Ask for a new code, keep it in the pending file, show it and stop.
+async function newCode(base, prev, firstLine) {
+  const who = whoRan();
+  const client = prev && typeof prev.client === "string" && /^[a-z0-9+_.-]{1,64}$/.test(prev.client) ? prev.client : "cli";
+  const installer = installerOf(prev);
+  let r;
+  try {
+    r = await post(base + "/device/code", { client, platform: process.platform, installer, ran_by: who.ran_by, agent: who.agent, via: "connect" }, CODE_TIMEOUT_MS);
+  } catch { return unreachable(); }
+  if (r.status === 429) return failed(`ACP has issued too many codes to this network for now. Try again in a few minutes:  ${CMD}`);
+  const d = r.data;
+  const address = webAddress(clean(d.verification_uri_complete, 500)) || webAddress(clean(d.verification_uri, 500));
+  if (!r.ok || typeof d.device_code !== "string" || !d.device_code || !isUserCode(d.user_code) || !address) return unreachable();
+  const ttl = Number(d.expires_in) > 0 ? Number(d.expires_in) : 900;
+  const next = {
+    v: 1,
+    device_code: d.device_code,
+    user_code: d.user_code,
+    verification_uri_complete: address,
+    interval: Number(d.interval) > 0 ? Number(d.interval) : 5,
+    expires_at_ms: Date.now() + ttl * 1000,
+    api_base: base,
+    client,
+    installer,
+    installer_rev: clean(prev && prev.installer_rev, 32),
+    harnesses: clean(prev && prev.harnesses, 200),
+    ran_by: who.ran_by,
+    agent: who.agent,
+    via: "connect",
+  };
+  try { writePrivate(PENDING, JSON.stringify(next) + "\n"); } catch { return failed(`Could not write ${PENDING}. Nothing was changed.`); }
+  finish(4, "new_code", [
+    firstLine,
+    `Open:  ${next.verification_uri_complete}`,
+    `Code:  ${next.user_code}  (expires in ${expiresIn(next.expires_at_ms)})`,
+    `Approve it, then run this again:  ${CMD}`,
+  ]);
+}
+
+// The code was approved: save the key, then make the same first hook call
+// and the same outcome report the installer makes after its own sign-in.
+async function connected(base, pending, data) {
+  const key = data.apiKey.trim();
+  try { writePrivate(CREDS, key + "\n"); } catch { return failed(`The code was approved, but ${CREDS} could not be written. Run this again for a new code:  ${CMD}`); }
+  try { fs.unlinkSync(PENDING); } catch {}
+  const who = whoRan();
+  const installer = installerOf(pending);
+  const harnesses = clean(pending.harnesses, 200);
+  const hook = path.join(ACP_DIR, "govern.mjs");
+  if (fs.existsSync(hook)) {
+    try {
+      spawnSync(process.execPath, [hook], {
+        input: JSON.stringify({ tool_name: "install.verify", tool_input: { harness: harnesses, installer }, session_id: `install-${Math.floor(Date.now() / 1000)}`, hook_event_name: "PreToolUse" }),
+        env: { ...process.env, ACP_CLIENT: "installer" },
+        stdio: ["pipe", "ignore", "ignore"],
+        timeout: AFTER_TIMEOUT_MS,
+      });
+    } catch {}
+  }
+  if (process.env.ACP_NO_REPORT !== "1") {
+    try {
+      await post(base + "/install/report", {
+        outcome: "completed", exit_code: 0, step: "done", installer,
+        version: clean(pending.installer_rev, 32),
+        os: process.platform,
+        arch: typeof os.machine === "function" ? os.machine() : os.arch(),
+        harnesses, env: process.env.CI ? "ci" : "", detail: "",
+        ran_by: who.ran_by, agent: who.agent, via: "connect",
+      }, AFTER_TIMEOUT_MS, key.startsWith("gsk_") ? key : "");
+    } catch {}
+  }
+  let slug = clean(data.workspace, 64) || clean(data.tenantSlug, 64) || (key.startsWith("gsk_") ? key.split("_")[1] || "" : "");
+  if (!/^[A-Za-z0-9_-]+$/.test(slug)) slug = "";
+  finish(0, "connected", [
+    slug ? `ACP is connected. Workspace: ${slug}` : "ACP is connected.",
+    "The key is saved in ~/.acp/credentials, readable only by you.",
+    "Hooks start with your next agent session. To use them now, restart your agent.",
+  ]);
+}
+
+async function main() {
+  if (readKey()) return alreadyConnected();
+  if (typeof fetch !== "function" || typeof AbortSignal.timeout !== "function") {
+    return failed(`ACP needs Node 18 or newer. This is ${process.version}.`);
+  }
+
+  // API base: ACP_API_BASE, else the one the pending code came from, else
+  // production. A refused ACP_API_BASE stops here and sends nothing; a
+  // pending file with a refused base is treated as unreadable.
+  let pending = readPending();
+  let base = PROD;
+  if (process.env.ACP_API_BASE) {
+    base = checkBase(process.env.ACP_API_BASE);
+    if (!base) return failed("ACP_API_BASE must be an https address at agenticcontrolplane.com, or an address on 127.0.0.1 or localhost. Nothing was sent.");
+  } else if (pending && pending.api_base) {
+    const fromFile = checkBase(String(pending.api_base));
+    if (fromFile) base = fromFile; else pending = null;
+  }
+
+  if (!pending) return newCode(base, null, "Here is your approval code.");
+  if (Date.now() > pending.expires_at_ms - 5000) {
+    // Past the time the code was issued with. ACP keeps a code that was
+    // approved redeemable for 60 minutes after the approval, so ask once
+    // before asking the person to approve a new code.
+    let r = null;
+    try { r = await post(base + "/device/token", { device_code: pending.device_code }, TOKEN_TIMEOUT_MS); } catch {}
+    if (r && r.ok && typeof r.data.apiKey === "string" && r.data.apiKey.trim()) return connected(base, pending, r.data);
+    return newCode(base, pending, "That code expired, so here is a new one.");
+  }
+
+  const deadline = Date.now() + waitSeconds() * 1000;
+  let wait = Math.min(60, Math.max(1, Number(pending.interval) || 5)) * 1000;
+  let answered = false;   // the server said "not approved yet" at least once
+  let misses = 0;         // requests in a row that got no response at all
+  for (;;) {
+    let r = null;
+    try { r = await post(base + "/device/token", { device_code: pending.device_code }, TOKEN_TIMEOUT_MS); } catch {}
+    if (!r) { misses += 1; if (misses >= 3) return unreachable(); } else misses = 0;
+    if (r && r.ok && typeof r.data.apiKey === "string" && r.data.apiKey.trim()) return connected(base, pending, r.data);
+    if (r && r.status >= 400 && r.status < 500) {
+      if (r.data.error === "slow_down" || r.status === 429) { wait += 5000; answered = true; }
+      else if (r.data.error === "authorization_pending") answered = true;
+      // Another run may have saved the key while this one was waiting.
+      else if (readKey()) return alreadyConnected();
+      else return newCode(base, pending, "That code expired, so here is a new one.");
+    }
+    if (Date.now() + wait > deadline) break;
+    await sleep(wait);
+  }
+  if (!answered) return unreachable();
+  finish(3, "waiting_for_approval", [
+    "Still waiting for approval.",
+    `Open:  ${clean(pending.verification_uri_complete, 500)}`,
+    `Code:  ${pending.user_code}  (expires in ${expiresIn(pending.expires_at_ms)})`,
+    `Run this again after approving:  ${CMD}`,
+  ]);
+}
+
+main().catch(() => unreachable());
+ACPCONNECT
+  chmod +x "$CONFIG_DIR/bin/acp-connect"
+
   # acp-uninstall — the exit, shipped with the entrance. The script itself
   # is cached into ~/.acp so removal needs no network and no docs page:
   # getting out must never depend on us being reachable. The curl is only
@@ -4031,6 +4556,7 @@ POLICY
   echo ""
   echo "  If ACP is useful, a star helps others find it: https://github.com/agentic-control-plane/claude-code-acp-plugin"
   echo ""
+  _acp_also_found
   exit 0
 fi
 
@@ -4056,7 +4582,7 @@ if [ "$UPDATE_MODE" = true ]; then
   exit 0
 fi
 
-if [ -f "$CREDS_FILE" ]; then
+if [ -f "$CREDS_FILE" ] && { [ "$ACP_NONBLOCK" != true ] || [ -n "$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')" ]; }; then
   echo "  Credentials already configured."
   echo ""
   # No TTY (an agent re-running the installer for its user, CI, a piped
@@ -4064,10 +4590,12 @@ if [ -f "$CREDS_FILE" ]; then
   # /dev/tty — found by scripts/test-install-sandbox.sh, 2026-09-07.
   # ACP_RECONFIGURE=1 forces a re-login without a prompt.
   REPLY=""
-  if [ "${ACP_RECONFIGURE:-0}" = 1 ]; then
+  if [ "${ACP_RECONFIGURE:-0}" = 1 ] && [ "$ACP_NONBLOCK" != true ]; then
     REPLY=y
-  elif [ -r /dev/tty ] && read -p "  Reconfigure? (y/N) " -n 1 -r </dev/tty 2>/dev/null; then
+  elif [ "$ACP_NONBLOCK" != true ] && [ -r /dev/tty ] && read -p "  Reconfigure? (y/N) " -n 1 -r </dev/tty 2>/dev/null; then
     :
+  elif [ "$ACP_NONBLOCK" = true ]; then
+    echo "  Keeping the existing key. To sign in again, run the installer with --wait and ACP_RECONFIGURE=1."
   else
     echo "  (no terminal — keeping the existing key; set ACP_RECONFIGURE=1 to re-login)"
   fi
@@ -4083,6 +4611,8 @@ if [ -f "$CREDS_FILE" ]; then
     # with step=done is the number the funnel counts).
     ACP_STEP="rerun"
     _acp_report completed 0 >/dev/null
+    _acp_also_found
+    if [ "$ACP_NONBLOCK" = true ]; then echo "ACP_STATUS=connected"; fi
     exit 0
   fi
 fi
@@ -4097,10 +4627,12 @@ fi
 # ── Done ──────────────────────────────────────────────────────────────
 
 echo ""
+if [ "$ACP_NONBLOCK" != true ]; then
 echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "  Hooks installed for: $INSTALLED"
 echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
+fi
 
 # ── Get the key ONTO THIS MACHINE (device code, RFC 8628) ─────────────
 ACP_STEP="device_flow"
@@ -4114,9 +4646,121 @@ ACP_STEP="device_flow"
 # original paste flow unfixable on Windows and in curl|bash).
 KEY_SEEN=false
 ACP_UNGOVERNED=false
-DEVICE_BUDGET=300   # seconds; the code itself lives longer, but a curl|bash
-                    # must not hang indefinitely if the user walks away.
+# Seconds to wait for the approval. The code itself lives 15 minutes, and
+# the code is saved for acp-connect, so a later approval still finishes; but
+# a curl|bash must not hang indefinitely if the person walks away. 300 was
+# too short: a person who signed up first approved 5 seconds after it ended.
+DEVICE_BUDGET="${ACP_DEVICE_WAIT_SECONDS:-600}"
+case "$DEVICE_BUDGET" in ''|*[!0-9]*|????*) DEVICE_BUDGET=600 ;; esac
+DEVICE_BUDGET=$((10#$DEVICE_BUDGET))
+if [ "$DEVICE_BUDGET" -lt 1 ] || [ "$DEVICE_BUDGET" -gt 900 ]; then DEVICE_BUDGET=600; fi
 
+# The command that finishes sign-in later, with the code saved below.
+if [ "$ACP_VIA" = npx ]; then
+  _acp_connect_cmd="npx -y @agenticcontrolplane/install connect"
+else
+  _acp_connect_cmd="node ~/.acp/bin/acp-connect"
+fi
+_acp_harness_list="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/g; s/ /-/g')"
+
+# Save the code for acp-connect: DEVICE_INFO on stdin (never argv: argv is
+# readable via ps). The file is removed and then created new, so a link
+# left at that path is never written through. Exit 0 only when saved.
+_acp_save_pending() {
+  node -e '
+    const fs = require("fs");
+    const [file, apiBase, client, rev, harnesses, ranBy, agent, via] = process.argv.slice(1);
+    const [userCode, url, deviceCode, interval, expiresIn] = fs.readFileSync(0, "utf8").split("\t");
+    if (!deviceCode || !userCode) process.exit(1);
+    // acp-connect accepts only a code of this shape and a web address.
+    if (!/^[A-Z0-9-]{4,16}$/.test(userCode) || !/^https?:\/\/\S+$/.test(url || "")) process.exit(1);
+    const pending = {
+      v: 1, device_code: deviceCode, user_code: userCode, verification_uri_complete: url,
+      interval: Number(interval) || 5, expires_at_ms: Date.now() + (Number(expiresIn) || 900) * 1000,
+      api_base: apiBase, client: client || "cli", installer: "sh", installer_rev: rev,
+      harnesses, ran_by: ranBy, agent, via,
+    };
+    try { fs.unlinkSync(file); } catch {}
+    fs.writeFileSync(file, JSON.stringify(pending) + "\n", { mode: 0o600, flag: "wx" });
+    try { fs.chmodSync(file, 0o600); } catch {}
+  ' "$(_acp_np "$CONFIG_DIR/pending-device.json")" "$API_BASE" "$CLIENT_SLUG" "$ACP_INSTALLER_REV" "$_acp_harness_list" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" 2>/dev/null
+}
+
+# A run that does not wait may be run again before the person has approved.
+# If the code saved by the earlier run is still good (same ACP address, more
+# than a minute left), show that one again: asking for a new code would
+# leave the person approving a code this machine no longer holds. Only the
+# code to show, the link and the minutes left come back to the shell; the
+# device code stays in the file.
+_nb_reuse=""
+if [ "$ACP_NONBLOCK" = true ]; then
+  _nb_reuse="$(node -e '
+    const fs = require("fs");
+    const [file, apiBase] = process.argv.slice(1);
+    try {
+      const p = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!p || typeof p !== "object") process.exit(1);
+      if (typeof p.device_code !== "string" || !p.device_code) process.exit(1);
+      if (typeof p.user_code !== "string" || !/^[A-Z0-9-]{4,16}$/.test(p.user_code)) process.exit(1);
+      const url = p.verification_uri_complete;
+      if (typeof url !== "string" || url.length > 500 || !/^https?:\/\/[\x21-\x7e]+$/.test(url)) process.exit(1);
+      const base = (s) => s.replace(/\/+$/, "");
+      if (typeof p.api_base !== "string" || base(p.api_base) !== base(apiBase)) process.exit(1);
+      if (!Number.isFinite(p.expires_at_ms)) process.exit(1);
+      const left = p.expires_at_ms - Date.now();
+      // More than two hours left is not a time ACP gives a code.
+      if (left <= 60000 || left > 7200000) process.exit(1);
+      process.stdout.write([p.user_code, url, Math.ceil(left / 60000)].join("\t"));
+    } catch { process.exit(1); }
+  ' "$(_acp_np "$CONFIG_DIR/pending-device.json")" "$API_BASE" 2>/dev/null || true)"
+fi
+
+DEVICE_INFO=""
+# true once the code request got an HTTP answer through curl
+_ACP_DC_HTTP=false
+if [ -z "$_nb_reuse" ]; then
+if command -v curl > /dev/null 2>&1; then
+  # Node.js builds and reads the JSON; curl does the network.
+  _dc_resp="$(node -e '
+    process.stdout.write(JSON.stringify({ client: process.argv[1] || "cli", platform: process.platform, installer: "sh", ran_by: process.argv[2] || undefined, agent: process.argv[3] || undefined, via: process.argv[4] || undefined }));
+  ' "$CLIENT_SLUG" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" 2>/dev/null \
+    | { _acp_post_json "$API_BASE/device/code" 10; printf '\n%s' "$_ACP_CURL_RC"; } || true)"
+  # Last line: curl's exit code. The line before it: the HTTP status.
+  _acp_nl=$'\n'
+  _dc_rc="${_dc_resp##*"$_acp_nl"}"
+  case "$_dc_rc" in ''|*[!0-9]*) _dc_rc="unknown" ;; esac
+  _dc_resp="${_dc_resp%"$_acp_nl"*}"
+  _dc_status="${_dc_resp##*"$_acp_nl"}"
+  DEVICE_INFO="$(printf '%s' "$_dc_resp" | node -e '
+    const raw = require("fs").readFileSync(0, "utf8");
+    const cut = raw.lastIndexOf("\n");
+    const status = Number((cut < 0 ? raw : raw.slice(cut + 1)).trim());
+    if (!(status >= 200 && status < 300)) process.exit(1);
+    let d;
+    try { d = JSON.parse(raw.slice(0, cut)); } catch { process.exit(1); }
+    if (!d || !d.device_code || !d.user_code) process.exit(1);
+    process.stdout.write([
+      d.user_code,
+      d.verification_uri_complete || d.verification_uri,
+      d.device_code,
+      d.interval || 5,
+      d.expires_in || 900,
+    ].join("\t"));
+  ' 2>/dev/null || true)"
+  case "$_dc_status" in
+    000|'') ;;
+    [0-9][0-9][0-9]) _ACP_DC_HTTP=true ;;
+  esac
+  # Why the request failed, for the report: a status or an error code only.
+  if [ -z "$DEVICE_INFO" ]; then
+    case "$_dc_status" in
+      2[0-9][0-9]) _acp_note dc bad_response ;;
+      000|'') _acp_note dc "curl_$_dc_rc" ;;
+      [0-9][0-9][0-9]) _acp_note dc "http_$_dc_status" ;;
+      *) _acp_note dc "curl_$_dc_rc" ;;
+    esac
+  fi
+else
 DEVICE_INFO="$(node -e '
   const API = process.argv[1];
   (async () => {
@@ -4134,15 +4778,122 @@ DEVICE_INFO="$(node -e '
         d.verification_uri_complete || d.verification_uri,
         d.device_code,
         d.interval || 5,
+        d.expires_in || 900,
       ].join("\t"));
     } catch { process.exit(1); }
   })();
 ' "$API_BASE" "$CLIENT_SLUG" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" 2>/dev/null || true)"
+fi
+fi
 
 USER_CODE="$(printf "%s" "$DEVICE_INFO" | cut -f1)"
 VERIFY_URL="$(printf "%s" "$DEVICE_INFO" | cut -f2)"
 DEVICE_CODE="$(printf "%s" "$DEVICE_INFO" | cut -f3)"
 DEVICE_INTERVAL="$(printf "%s" "$DEVICE_INFO" | cut -f4)"
+DEVICE_EXPIRES_IN="$(printf "%s" "$DEVICE_INFO" | cut -f5)"
+case "$DEVICE_EXPIRES_IN" in ''|*[!0-9]*|?????????*) DEVICE_EXPIRES_IN=900 ;; esac
+
+# ── Not waiting: hand the approval to the person and stop ─────────────
+# The hooks are written and pass every call through until a key exists.
+# Save the pending code for acp-connect, print the link and the code,
+# report, and exit. Nothing here reads the terminal or waits.
+if [ "$ACP_NONBLOCK" = true ]; then
+  _nb_connect="$_acp_connect_cmd"
+  _nb_status="error"
+  _nb_why="unreachable"
+  _nb_opened=false
+  _nb_minutes=$(( (10#$DEVICE_EXPIRES_IN + 59) / 60 ))
+  ACP_STEP="device_code_unavailable"
+  # A reply with a line break inside a field is not a code to show or save:
+  # treat it as a request that failed.
+  case "$DEVICE_INFO" in *$'\n'*|*$'\r'*) DEVICE_CODE="" ;; esac
+  if [ -n "$_nb_reuse" ]; then
+    # The earlier code is still good: show it again. Nothing is requested,
+    # the file is left as it is, and the browser is not opened a second time.
+    USER_CODE="$(printf '%s' "$_nb_reuse" | cut -f1)"
+    VERIFY_URL="$(printf '%s' "$_nb_reuse" | cut -f2)"
+    _nb_minutes="$(printf '%s' "$_nb_reuse" | cut -f3)"
+    case "$_nb_minutes" in ''|*[!0-9]*|?????*) _nb_minutes=15 ;; esac
+    _nb_minutes=$(( 10#$_nb_minutes ))
+    _nb_status="waiting_for_approval"
+    ACP_STEP="awaiting_approval"
+  elif [ -z "$DEVICE_CODE" ]; then
+    :
+  elif printf '%s' "$DEVICE_INFO" | _acp_save_pending; then
+    _nb_status="waiting_for_approval"
+    ACP_STEP="awaiting_approval"
+    # Open the approval page only for an agent the installer can name, on a
+    # machine where a browser can appear: never in CI, over SSH, or for a
+    # plain script. xdg-open can stay in the foreground until the browser
+    # closes, so it is started detached and its result is not known; only
+    # `open` exiting 0 is reported as opened.
+    if [ "$ACP_RAN_BY" = agent ] && [ "$ACP_AGENT_SLUG" != other ] && [ -z "${CI:-}" ] && [ -z "${SSH_CONNECTION:-}" ] && [ "${ACP_NO_OPEN:-}" != "1" ]; then
+      if command -v open > /dev/null 2>&1; then
+        if open "$VERIFY_URL" > /dev/null 2>&1; then _nb_opened=true; fi
+      elif command -v xdg-open > /dev/null 2>&1; then
+        ( xdg-open "$VERIFY_URL" </dev/null >/dev/null 2>&1 & )
+      fi
+    fi
+  else
+    _nb_why="not_saved"
+    ACP_STEP="pending_not_saved"
+  fi
+  if [ "$_nb_minutes" -lt 1 ]; then _nb_minutes=1; fi
+  echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo "  ACP is installed but not connected yet"
+  echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  echo ""
+  echo "  Set up for: $INSTALLED"
+  echo "  A hook now runs before and after each tool call in those tools. Until the"
+  echo "  approval is finished, it sends nothing to ACP, and those tools work as before."
+  echo ""
+  if [ "$_nb_status" = waiting_for_approval ]; then
+    echo "  One step left, for the person at this machine:"
+    echo "    Open:  $VERIFY_URL"
+    echo "    Check the code matches:  $USER_CODE"
+    echo "    Click \"Approve this device\". The code expires in $_nb_minutes minutes."
+    if [ "$_nb_opened" = true ]; then echo "  The approval page was opened in your browser."; fi
+    echo ""
+    echo "  Then run this to finish. It waits up to 75 seconds and is safe to run again:"
+    echo "    $_nb_connect"
+    echo "  Nothing needs to be copied or pasted: that command saves the key on this machine."
+  elif [ "$_nb_why" = not_saved ]; then
+    echo "  Could not save the approval code on this machine. Your tools work as before."
+    echo "  Try again:  $_nb_connect"
+  else
+    echo "  Could not reach ACP to start the approval. Your tools work as before."
+    echo "  Try again:  $_nb_connect"
+  fi
+  echo ""
+  # Exit code: a script with no key ends with 2, as a waiting run does when
+  # it gets no key, so a build or a provisioning step cannot pass without
+  # one. An agent run ends with 0 while the approval is waiting for the
+  # person, and with 1 when the approval could not be started.
+  if [ "$ACP_RAN_BY" = script ]; then _nb_exit=2
+  elif [ "$_nb_status" = waiting_for_approval ]; then _nb_exit=0
+  else _nb_exit=1
+  fi
+  if [ "$ACP_RAN_BY" = script ] && [ -n "${CI:-}" ]; then
+    echo "  In CI nobody is there to approve. Save a key to ~/.acp/credentials before running the installer."
+    echo ""
+  fi
+  _acp_also_found
+  # curl got an answer from ACP for the code request. The hook runs on
+  # Node.js, so check that too and say so now if it cannot get through.
+  if [ "$_ACP_DC_HTTP" = true ]; then
+    _acp_node_reach
+    if [ "$ACP_NODE_NET" != ok ]; then
+      _acp_node_warn "     curl can reach ACP from here. The ACP hook"
+      echo ""
+    fi
+  fi
+  echo "  Remove everything: acp-uninstall"
+  _acp_report "$ACP_PENDING_OUTCOME" "$_nb_exit" >/dev/null
+  # Reported (or reporting is off): keep the exit trap quiet either way.
+  _ACP_REPORTED=true
+  echo "ACP_STATUS=$_nb_status"
+  exit "$_nb_exit"
+fi
 
 if [ -n "$DEVICE_CODE" ]; then
   echo "  Approve this machine — your code is:"
@@ -4152,7 +4903,16 @@ if [ -n "$DEVICE_CODE" ]; then
   # Always print the URL. Over SSH or on a headless box xdg-open exists but
   # opens nothing, and a code with nowhere to type it is a dead end.
   echo "  Approve at: $VERIFY_URL"
-  if command -v open > /dev/null 2>&1; then
+  # No browser to open over SSH or on a Linux machine with no display: the
+  # link works from any device, and this run keeps waiting for the approval.
+  _acp_no_browser=false
+  if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then _acp_no_browser=true; fi
+  if ! command -v open > /dev/null 2>&1 && command -v xdg-open > /dev/null 2>&1 \
+    && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then _acp_no_browser=true; fi
+  if [ "$_acp_no_browser" = true ]; then
+    echo "  ${C_DIM}No browser needed on this machine: open that link on any device (phone or"
+    echo "  laptop), sign in and approve. The code is pre-filled.${C_RESET}"
+  elif command -v open > /dev/null 2>&1; then
     open "$VERIFY_URL" 2>/dev/null || true
     echo "  ${C_DIM}Opening your browser (code is pre-filled)…${C_RESET}"
   elif command -v xdg-open > /dev/null 2>&1; then
@@ -4160,12 +4920,71 @@ if [ -n "$DEVICE_CODE" ]; then
     echo "  ${C_DIM}Opening your browser (code is pre-filled)…${C_RESET}"
   fi
   echo ""
-  printf "  %sWaiting for approval (up to %ss; Ctrl+C is safe — re-run any time)%s " \
-    "$C_DIM" "$DEVICE_BUDGET" "$C_RESET"
+  # Saved before waiting, so an approval that comes after the wait (or
+  # after Ctrl+C) is finished by acp-connect with this same code.
+  # Not on a Reconfigure: a key is already here, and acp-connect would keep it.
+  _acp_pending_saved=false
+  _acp_code_dead=false
+  if [ -z "$CREDS_BEFORE" ]; then
+    case "$DEVICE_INFO" in
+      *$'\n'*|*$'\r'*) ;;
+      *) if printf '%s' "$DEVICE_INFO" | _acp_save_pending; then _acp_pending_saved=true; fi ;;
+    esac
+  fi
+  if [ "$_acp_pending_saved" = true ]; then
+    printf "  %sWaiting for approval (up to %s minutes; Ctrl+C is safe — finish later with: %s)%s " \
+      "$C_DIM" "$(( (DEVICE_BUDGET + 59) / 60 ))" "$_acp_connect_cmd" "$C_RESET"
+  else
+    printf "  %sWaiting for approval (up to %s minutes; Ctrl+C is safe — re-run any time)%s " \
+      "$C_DIM" "$(( (DEVICE_BUDGET + 59) / 60 ))" "$C_RESET"
+  fi
 
   # Writes the key itself on success. Progress goes to stderr so stdout
   # stays clean for anything piping this installer.
-  if printf '%s' "$DEVICE_CODE" | node -e '
+  if command -v curl > /dev/null 2>&1; then
+    # curl asks, Node.js decides. The device code and the key travel on
+    # stdin only; the key is written to the credentials file by Node.js and
+    # is never printed or held in a shell variable.
+    _tk_wait="$DEVICE_INTERVAL"
+    case "$_tk_wait" in ''|*[!0-9]*|??????*) _tk_wait=5 ;; esac
+    _tk_wait=$((10#$_tk_wait))
+    if [ "$_tk_wait" -lt 1 ]; then _tk_wait=1; fi
+    _tk_deadline=$(( $(date +%s) + DEVICE_BUDGET ))
+    while [ "$(date +%s)" -lt "$_tk_deadline" ]; do
+      sleep "$_tk_wait"
+      _tk="$(printf '%s' "$DEVICE_CODE" | node -e '
+        process.stdout.write(JSON.stringify({ device_code: require("fs").readFileSync(0, "utf8").trim() }));
+      ' 2>/dev/null | _acp_post_json "$API_BASE/device/token" 30 | node -e '
+        const fs = require("fs");
+        const credsFile = process.argv[1];
+        const raw = fs.readFileSync(0, "utf8");
+        const cut = raw.lastIndexOf("\n");
+        const status = (cut < 0 ? raw : raw.slice(cut + 1)).trim();
+        const decide = () => {
+          if (status === "000" || !/^[0-9]{3}$/.test(status)) return "net";
+          let body;
+          try { body = JSON.parse(raw.slice(0, cut)); } catch { return "net"; }
+          if (!body || typeof body !== "object") return "stop";
+          if (status[0] === "2" && typeof body.apiKey === "string" && body.apiKey.trim()) {
+            fs.writeFileSync(credsFile, body.apiKey.trim() + "\n", { mode: 0o600 });
+            try { fs.chmodSync(credsFile, 0o600); } catch {}
+            return "ok";
+          }
+          if (body.error === "slow_down") return "slow_down";
+          if (body.error === "authorization_pending") return "pending";
+          return "stop";   // expired_token, access_denied, anything unexpected
+        };
+        process.stdout.write(decide());
+      ' "$(_acp_np "$CREDS_FILE")" 2>/dev/null || true)"
+      case "$_tk" in
+        ok) KEY_SEEN=true; break ;;
+        slow_down) _tk_wait=$((_tk_wait + 5)); printf '_' >&2 ;;
+        pending) printf '.' >&2 ;;
+        net) printf '~' >&2 ;;
+        *) _acp_code_dead=true; break ;;
+      esac
+    done
+  elif printf '%s' "$DEVICE_CODE" | node -e '
     const fs = require("fs");
     // The device code arrives on stdin, never argv: argv is world-readable
     // via ps, and anyone who reads the code can race us for the minted key.
@@ -4221,6 +5040,12 @@ fi
 if [ "$KEY_SEEN" = false ] && [ -n "$CREDS_BEFORE" ]; then
   KEY_SEEN=true
 fi
+# A key is saved: the pending code is spent (or not needed). Without one,
+# the saved code stays for acp-connect.
+if [ "$KEY_SEEN" = true ]; then rm -f "$CONFIG_DIR/pending-device.json" 2>/dev/null || true; fi
+# The hook runs on Node.js: check that Node.js reaches ACP before saying
+# this machine is protected. The result goes into the report either way.
+_acp_node_reach
 echo ""
 echo ""
 if [ "$KEY_SEEN" = true ]; then
@@ -4228,7 +5053,12 @@ if [ "$KEY_SEEN" = true ]; then
   HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
     -H "Authorization: Bearer $ACP_KEY" \
     "$API_BASE/api/v1/runs?window=6h" 2>/dev/null || true)"
-  if [ "$HTTP_CODE" = "200" ]; then
+  if [ "$HTTP_CODE" = "200" ] && [ "$ACP_NODE_NET" != ok ]; then
+    # The key is good, but the hook would not get through: say so, and do
+    # not claim a first call.
+    ACP_NODE_UNREACHABLE=true
+    _acp_node_warn "     curl can reach ACP from here, so your key is saved and valid. The ACP hook"
+  elif [ "$HTTP_CODE" = "200" ]; then
     # First GOVERNED call, through the real hook path (node + govern.mjs +
     # gateway + audit log). Distinguishes "installed and idle" from "hook
     # broken" server-side, and the user's dashboard gets its first row.
@@ -4273,6 +5103,7 @@ if [ "$KEY_SEEN" = true ]; then
       echo "  ${C_DIM}Live checklist:${C_RESET} $DASHBOARD_BASE  (Coverage card, per agent)"
     fi
   else
+    _acp_note verify "${HTTP_CODE:-000}"
     echo "  ${C_RED}Couldn't verify the key${C_RESET} (HTTP ${HTTP_CODE:-000})."
     echo "  ${C_DIM}Check that ~/.acp/credentials contains exactly the key the page showed,${C_RESET}"
     echo "  ${C_DIM}then confirm your first calls at${C_RESET} $DASHBOARD_BASE/activity"
@@ -4292,9 +5123,31 @@ else
   echo "  Until you save one, every tool call runs UNCHECKED and nothing is"
   echo "  audited. This install is not protecting you yet."
   echo ""
-  echo "  Finish logging in, then run:"
-  echo ""
-  echo "    echo 'YOUR_API_KEY' > ~/.acp/credentials"
+  if [ "${_acp_pending_saved:-false}" = true ]; then
+    # The wait ended before the approval came. The code is saved on this
+    # machine, so approving and then running acp-connect finishes it with
+    # nothing to copy. acp-connect asks for a new code if this one expired.
+    if [ "${_acp_code_dead:-false}" = true ]; then
+      # Declined or expired: that code cannot be approved any more.
+      echo "  That code can no longer be used (it was declined or has expired). To finish, run:"
+      echo ""
+      echo "    $_acp_connect_cmd"
+      echo ""
+      echo "  It shows a new code to approve, then saves the key."
+    else
+      echo "  The approval did not arrive in time. To finish:"
+      echo ""
+      echo "    1. If you have not approved yet, open $VERIFY_URL"
+      echo "       and approve code $USER_CODE"
+      echo "    2. Then run:  $_acp_connect_cmd"
+    fi
+    echo ""
+    echo "  Nothing needs to be copied or pasted: that command saves the key on this machine."
+  else
+    echo "  Finish logging in, then run:"
+    echo ""
+    echo "    echo 'YOUR_API_KEY' > ~/.acp/credentials"
+  fi
   echo ""
   echo "  Then restart your agent and confirm at $DASHBOARD_BASE/activity"
 fi
@@ -4352,7 +5205,7 @@ echo ""
 echo "  ${C_DIM}What this wrote, and how to undo it: $SITE_BASE/trust"
 echo "  Remove everything, keeping your own config:  acp-uninstall${C_RESET}"
 echo ""
-if [ "${ACP_UNGOVERNED:-false}" != true ]; then
+if [ "${ACP_UNGOVERNED:-false}" != true ] && [ "$ACP_NODE_UNREACHABLE" != true ]; then
   echo "  If ACP is useful, a star helps others find it: https://github.com/agentic-control-plane/claude-code-acp-plugin"
   echo ""
 fi
@@ -4361,8 +5214,16 @@ fi
 # is detectable by a wrapper, a CI check, or the user's shell — not only by
 # reading the banner. Distinct code (2) so it is not confused with a crash.
 if [ "${ACP_UNGOVERNED:-false}" = true ]; then
-  ACP_STEP="no_key"
+  # approval_timeout: a code was shown and saved, the approval did not come
+  # back in time; acp-connect can still finish it. no_key: anything else.
+  if [ "${_acp_pending_saved:-false}" = true ]; then ACP_STEP="approval_timeout"; else ACP_STEP="no_key"; fi
   exit 2
+fi
+# Key saved and valid, but Node.js cannot reach ACP: the hook cannot either.
+if [ "$ACP_NODE_UNREACHABLE" = true ]; then
+  ACP_STEP="node_unreachable"
+  ACP_OUTCOME="failed"
+  exit 3
 fi
 ACP_STEP="done"
 [ "$UPDATE_MODE" = false ] && _acp_report completed 0 >/dev/null

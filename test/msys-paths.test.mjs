@@ -150,7 +150,13 @@ const RUN_LINES = LINES.map((l, i) => ({ l, n: i + 1 })).filter(({ l }) => !/^\s
 
 // Written into a generated launcher, run later by the user's shell, not by
 // the installer. Runtime paths are a separate follow-up.
-const RUNTIME_ONLY = [/^node "\$HOME\/\.acp\/bin\/acp-claude-resume\.mjs" "\$@"$/];
+const RUNTIME_ONLY = [
+  /^node "\$HOME\/\.acp\/bin\/acp-claude-resume\.mjs" "\$@"$/,
+  // Records the Node version for the install report: "node" is the note's name, nothing runs.
+  /^_acp_note node "\$_node_ver"$/,
+  // JavaScript inside acp-connect: the command it prints for the user to run later.
+  /^: `node "\$\{__filename\}"`;$/,
+];
 
 test("every script path handed to node (node \"$X...\") goes through _acp_np", () => {
   const bad = RUN_LINES
