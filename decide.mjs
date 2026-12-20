@@ -142,7 +142,7 @@ function firstSubcommand(args) {
 // A compound command classifies by its MOST PRIVILEGED segment, and decide()
 // policy-checks EVERY segment (strictest verdict wins) — classifying by the
 // first segment let `true && gcloud …` run under Bash.true. Rank
-// mirrors the gateway's fix for this class of bypass: benign
+// mirrors the gateway's fix for this class: benign
 // navigational bins lose to unknown bins, which lose to privileged bins.
 
 /** Benign / navigational binaries — never the interesting part of a
@@ -225,13 +225,31 @@ function bashUnits(toolName, toolInput) {
  * by a Bash.unknown rule, still falls back to "Bash" in the policy walk, and
  * honestly labeled as unparsed in the audit line rather than silently benign.
  */
+const HEREDOC_DELIM_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/g;
+/** Drop heredoc terminator lines (`EOF`) from stripped text: stripDataHeredocs
+ *  keeps them so its output still pairs, but for classification they are
+ *  not commands. `raw` is the original text the delimiters come from. */
+function stripHeredocTerminators(stripped, raw) {
+  if (!raw.includes("<<")) return stripped;
+  const delims = new Set();
+  let m;
+  HEREDOC_DELIM_RE.lastIndex = 0;
+  while ((m = HEREDOC_DELIM_RE.exec(raw)) !== null) delims.add(m[1] || m[2] || m[3]);
+  if (!delims.size) return stripped;
+  return stripped.split("\n").filter((l) => !delims.has(l.trim())).join("\n");
+}
+
 export function classifyTool(toolName, toolInput) {
   const name = String(toolName || "");
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
 
   if (name === "Bash" || name === "run_terminal_cmd" || name === "shell") {
     const cmd = String(input.command || input.cmd || "");
-    const units = commandUnits(cmd);
+    // A heredoc body written to a file is data, not a command line: a
+    // `cat > deploy.ps1 <<'EOF' … Remove-Item … EOF` is Bash.cat, the same
+    // class the gateway gives it. The
+    // terminator line is dropped too — a lone `EOF` is not a command.
+    const units = commandUnits(stripHeredocTerminators(stripDataHeredocs(cmd), cmd));
     if (!units.length) return cmd.trim() ? "Bash.unknown" : "Bash";
     let best = units[0];
     for (const u of units) if (privilegeRank(u.bin) > privilegeRank(best.bin)) best = u;
@@ -513,7 +531,7 @@ export function candidates(key) {
 }
 
 const VALID = new Set(["allow", "ask", "deny"]);
-// ── Destructive floor (ask-level) ──────────────────────────
+// ── Destructive floor (ask-level) ──
 // One rung below the hardline floor: things a human always wants to be asked
 // about, in every mode — a force push, destructive SQL handed to a database
 // client, a remote download piped into a shell, a recursive delete outside
@@ -674,12 +692,178 @@ export function destructiveFloor(toolName, toolInput, context) {
   }
   for (const t of texts) {
     const stripped = stripDataHeredocs(t);
-    // Quoted spans with whitespace are prose, not commands.
-    const masked = stripped.replace(/'[^']*\s[^']*'/g, "''").replace(/"[^"]*\s[^"]*"/g, '""');
+    const masked = maskQuotedProse(stripped);
     if (FORCE_PUSH_RE.test(masked)) return "force-pushes over shared git history";
     if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
+  }
+  return null;
+}
+
+/** Blank quoted spans that contain whitespace — prose, not commands — in
+ *  one left-to-right scan that pairs quotes the way the shell does. The
+ *  global-regex version paired a CLOSING quote with the next opening one:
+ *  in `A="x"; rm -rf "/"` it masked `; rm -rf ` as prose and the command
+ *  between two short quoted arguments vanished from the floor's view.
+ */
+export function maskQuotedProse(s) {
+  let out = "";
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (ch !== "'" && ch !== '"') { out += ch; i++; continue; }
+    let j = i + 1;
+    while (j < s.length && !(s[j] === ch && s[j - 1] !== "\\")) j++;
+    const inner = s.slice(i + 1, j);
+    if (j >= s.length) { out += ch + inner; break; }
+    out += /\s/.test(inner) ? ch + ch : ch + inner + ch;
+    i = j + 1;
+  }
+  return out;
+}
+
+// ── Uninstall floor (ask-level) ─────────────
+// Easy for the human, not for the agent. A human typing `acp-uninstall` in
+// a terminal never passes through this hook. An AGENT removing ACP asks —
+// and the OFFLINE floor is the one that matters most here: an outage, or
+// deleting the key first, must not be the uninstall path. Three shapes:
+//   (a) the sanctioned uninstaller: `acp-uninstall` / `acp-uninstall.cmd`
+//       in command position, or a shell/pwsh running the cached copy;
+//   (b) fetching the hosted uninstaller (curl/wget/irm/iwr/Invoke-*);
+//   (c) a recursive delete aimed at `.acp`, or at a VARIABLE in a payload
+//       that also names `.acp` — the 2026-09-17 removal bound the path two
+//       statements earlier (`$acp = Join-Path $env:USERPROFILE '.acp'`)
+//       and deleted `$acp`; no per-segment verb+path rule can see that.
+// Same fixtures as the gateway's floor, so an offline call and a governed
+// call agree.
+
+// Mirrors the gateway's classifier: same regexes, same
+// per-statement variable rule, so an offline call and a governed call agree.
+const UNINSTALL_WRAPPER = String.raw`(?:(?:sudo|doas|env|nice|nohup|setsid|stdbuf|timeout|time|command|builtin)\s+(?:-\S+\s+)*)*`;
+// `command acp-uninstall`, `npx acp-uninstall`, and a QUOTED full path
+// (`"$HOME/.acp/bin/acp-uninstall"`) are still the uninstaller in command position.
+const UNINSTALL_CMD_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:(?:npx|pnpx|bunx)\s+(?:-\S+\s+)*)?['"]?(?:\S*[/\\])?acp-uninstall(?:\.cmd)?(?=['"\s;&|)]|$)`,
+  "m",
+);
+// The cached uninstaller run by a launcher (`bash …`, `bash < …`, `source …`,
+// `. …`, PowerShell's `& "…\uninstall.ps1"`) …
+const UNINSTALL_SCRIPT_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:(?:(?:ba|z|da|k)?sh|pwsh|powershell)(?:\.exe)?\b|source\b|\.(?=\s)|&(?=\s))[^\n;|&]*?[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b`,
+  "im",
+);
+// … or executed directly (`~/.acp/uninstall.sh`).
+const UNINSTALL_SCRIPT_DIRECT_RE = /(?:^|[;&|]\s*|\$\(\s*)['"]?\S*[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b/im;
+const UNINSTALL_FETCH_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*?agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/i;
+// `find ~/.acp -delete` / `find ~ -name .acp -exec rm -rf {} +`.
+const FIND_DELETE_RE = /\bfind\b[^\n;|&]*?[\s'"/\\]\.acp(?![\w.-])[^\n;|&]*?\s(?:-delete\b|-exec\s+(?:\S*[/\\])?(?:rm|rmdir|unlink)\b)/i;
+// Inline scripts are quoted spans with whitespace (blanked by the prose
+// mask): scan the RAW literal for a tree-delete call naming .acp.
+const SCRIPT_LITERAL_RE = /\b(?:python\d?(?:\.\d+)?|node|ruby|perl)\b[^\n]*?\s-[a-zA-Z]*[ce]\s+(['"])([\s\S]*?)\1/gi;
+const SCRIPT_DELETE_CALL_RE = /\b(?:rmtree|rmSync|rmdirSync|rm_rf|rm_r|remove_tree|rimraf|removeSync|remove_dir_all)\b/;
+const SCRIPT_ACP_RE = /[/\\'"]\.acp(?![\w.-])/;
+// Turning the plugin off is the other exit.
+const PLUGIN_DISABLE_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:\S*[/\\])?claude(?:\.cmd|\.exe)?\s+plugins?\s+(?:disable|uninstall|remove|rm)\b[^\n;|&]*?(?:\s|['"])(?:agentic-control-plane|acp)(?![\w-])`,
+  "im",
+);
+// Any recursive-delete statement, POSIX / PowerShell / cmd.exe (`rd /s`).
+const RECURSIVE_DELETE_RE = /\b(?:remove-item|ri|rm|del|erase|rd|rmdir)\b([^\n;|&]*)/gi;
+const RECURSE_FLAG_RE = /\s(?:-(?!force\b)(?:recurse|[a-z]{0,3}r[a-z]{0,3})|\/s)(?=\s|$)/i;
+const VAR_OPERAND_RE = /(?:^|\s|\(|["'])(?:\$(?:\{|env:|[A-Za-z_])|%[A-Za-z_]\w*%)/;
+// `.acp` as a path component: NOT continued by a name character, so
+// `.acp;` / `.acp&` / `.acp,` are the dir; `.acpx`, `.acp-cache` are not.
+const ACP_DIR_MENTION_RE = /(?:^|[\s\\/'"(=])\.acp(?![\w.-])/m;
+const SEGMENT_SPLIT_RE = /(\n|;|&&|\|\||\||&)/;
+const ASSIGN_RE = /(?:^|[\s(;{])(?:(?:export|declare|local|readonly|typeset|set)\s+(?:-\w+\s+)*)?\$?(?:env:)?([A-Za-z_]\w*)\s*=(?!=)/gi;
+const LOOP_BIND_RE = /\b(?:for|foreach)\s*\(?\s*\$?([A-Za-z_]\w*)\s+in\b/gi;
+const VAR_REF_RE = /\$\{?(?:env:)?([A-Za-z_]\w*)|%([A-Za-z_]\w*)%/g;
+const PS_SHAPE_RE = /\$env:[A-Za-z_]\w*|\[[A-Za-z][\w.]*\]::|\s-ErrorAction\b|\b(?:Join-Path|Remove-Item|Write-Host|Test-Path|Get-ChildItem|Get-Content|Set-Content|Out-File|New-Item|Copy-Item|Move-Item|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|Start-Process)\b/i;
+// PowerShell's `-Command`/`-c` string is a launder the same way `sh -c` is.
+const PWSH_COMMAND_RE = /\b(?:powershell|pwsh)(?:\.exe)?\b[^'"\n;|&]*?\s-(?:c|command)\s+(['"])([\s\S]*?)\1/gi;
+
+/** Drop `# …` comments (a `#` at line start or after whitespace). Apply
+ *  AFTER the quote mask so a `#` inside a short quoted operand survives. */
+export function stripShellComments(s) {
+  return s.includes("#") ? s.replace(/(^|\s)#[^\n]*/g, "$1") : s;
+}
+
+function referencesVar(text, names) {
+  if (!names.size) return false;
+  VAR_REF_RE.lastIndex = 0;
+  let m;
+  while ((m = VAR_REF_RE.exec(text)) !== null) {
+    if (names.has((m[1] || m[2] || "").toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** The variable rule, per statement: a recursive delete of `$var` fires only
+ *  when its OWN segment names `.acp`, or `$var` was bound to a `.acp` path in
+ *  an earlier segment, or the operand arrives by pipeline from a segment
+ *  that names `.acp`. */
+function recursiveDeleteOfAcp(masked) {
+  const parts = masked.split(SEGMENT_SPLIT_RE);
+  const acpVars = new Set();
+  let prevMentions = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    const seg = parts[i];
+    const sep = i > 0 ? parts[i - 1] : "";
+    const mentions = ACP_DIR_MENTION_RE.test(seg) || referencesVar(seg, acpVars);
+    if (mentions) {
+      let b;
+      ASSIGN_RE.lastIndex = 0;
+      while ((b = ASSIGN_RE.exec(seg)) !== null) acpVars.add(b[1].toLowerCase());
+      LOOP_BIND_RE.lastIndex = 0;
+      while ((b = LOOP_BIND_RE.exec(seg)) !== null) acpVars.add(b[1].toLowerCase());
+    }
+    const piped = sep === "|" && prevMentions;
+    prevMentions = mentions;
+    RECURSIVE_DELETE_RE.lastIndex = 0;
+    let m;
+    while ((m = RECURSIVE_DELETE_RE.exec(seg)) !== null) {
+      const args = m[1] || "";
+      if (!RECURSE_FLAG_RE.test(args)) continue;
+      if (ACP_DIR_MENTION_RE.test(args) || piped) return true;
+      if (VAR_OPERAND_RE.test(args) && (mentions || referencesVar(args, acpVars))) return true;
+    }
+  }
+  return false;
+}
+
+/** Ask-level floor for an agent-initiated ACP removal: the label, or null. */
+export function uninstallFloor(toolName, toolInput) {
+  const name = String(toolName || "");
+  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
+  const cmd = String(input.command || input.cmd || "");
+  if (!cmd) return null;
+  const texts = [cmd];
+  for (const seg of splitSegments(cmd)) {
+    const { bin, args } = parseCommand(seg);
+    const inner = innerShellCommand(bin, args);
+    if (inner) texts.push(inner);
+  }
+  let m;
+  PWSH_COMMAND_RE.lastIndex = 0;
+  while ((m = PWSH_COMMAND_RE.exec(cmd)) !== null) texts.push(m[2]);
+  // Heredoc bodies and comments do not make a line PowerShell.
+  const pwsh = PS_SHAPE_RE.test(stripShellComments(maskQuotedProse(stripDataHeredocs(cmd))));
+  for (const t of texts) {
+    const masked = stripShellComments(maskQuotedProse(stripDataHeredocs(t)));
+    if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
+      return "runs the ACP uninstaller";
+    }
+    if (UNINSTALL_FETCH_RE.test(masked)) return "fetches the ACP uninstaller";
+    if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
+    if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
+      return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
+    }
+    SCRIPT_LITERAL_RE.lastIndex = 0;
+    let s;
+    while ((s = SCRIPT_LITERAL_RE.exec(t)) !== null) {
+      if (SCRIPT_DELETE_CALL_RE.test(s[2]) && SCRIPT_ACP_RE.test(s[2])) return "removes the ACP directory (script)";
+    }
   }
   return null;
 }
@@ -714,7 +898,7 @@ export function decide(toolName, toolInput, policy, context) {
 
   // EVERY unit of a compound command is policy-checked, and the strictest
   // matched rule wins (deny > ask > allow) — so `true && gcloud …` cannot
-  // slip a gcloud rule behind a benign first segment (#18).
+  // slip a gcloud rule behind a benign first segment.
   const units = bashUnits(toolName, toolInput);
   const keys = units && units.length ? [...new Set(units.map(unitKey))] : [key];
   let hit = null;
@@ -734,6 +918,16 @@ export function decide(toolName, toolInput, policy, context) {
         return { decision: def, reason: `local policy: default → ${def}`, source: "default", classified: key, contextGuard: shadow };
       })();
 
+  // Uninstall floor: an agent removing ACP
+  // asks, in every mode — a policy allow cannot loosen it. Checked before
+  // the destructive floor so the human reads what is actually happening
+  // ("removes ACP") rather than the generic shape ("pipes a download").
+  if (result.decision === "allow") {
+    const exit = uninstallFloor(toolName, toolInput);
+    if (exit) {
+      return { decision: "ask", reason: `uninstall floor: ${exit}`, source: "uninstall-floor", classified: key, contextGuard: shadow, floor: exit };
+    }
+  }
   // Destructive floor: tightens an allow to ask in every mode. A
   // policy deny or ask already stands; a policy allow cannot loosen it.
   if (result.decision === "allow") {

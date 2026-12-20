@@ -62,6 +62,17 @@ set -e
 #      and, when the sign-in request failed, a short reason code (an HTTP
 #      status or a network error code; never an address or a key).
 #
+#   8. Only on a network where Node.js cannot reach ACP but curl can (a
+#      proxy set in macOS System Settings, or a company certificate): save
+#      the proxy address and the company's certificates to
+#      ~/.acp/network.json and ~/.acp/corp-ca.pem, so the hook can connect.
+#      The installer reads the macOS System keychain, or names the Linux
+#      system certificate bundle. It adds nothing to and removes nothing
+#      from any keychain or system store, and writes nothing outside
+#      ~/.acp. A network.json you wrote yourself is never replaced. The
+#      report says only whether these files were written: no proxy
+#      address, no certificate name, no path.
+#
 # Needs Node.js 18 or newer: the hook runs on it. The installer checks
 # before it asks or writes anything, and stops (exit 1) when Node.js is
 # missing or older, saying what to install.
@@ -221,7 +232,7 @@ ACP_PENDING_OUTCOME="pending"
 # it died in, and prints where to get help. Best-effort by construction:
 # 5s cap, stdin closed, every error swallowed — it can never change the
 # exit code or block the install.
-ACP_INSTALLER_REV="2026-12-14"
+ACP_INSTALLER_REV="2026-12-20"
 ACP_STEP="start"
 ACP_OUTCOME=""  # set before an intentional non-zero exit that is not a failure
 _ACP_FAIL_AT=""
@@ -318,18 +329,20 @@ fi
 # and paste the digest. Hook fixes now reach machines with the installer
 # release (or `acp-update`, which re-runs this installer), not on every push.
 ACP_PIN_GOVERN_REPO="claude-code-acp-plugin"
-# Plugin 0.30.1 (main 8f354ac5): honours ~/.acp/failmode; includes 0.30.0 headless holds.
-ACP_PIN_GOVERN_REF="8e523b71750ec9cc996c016e398469c250cc58cf"
-ACP_PIN_GOVERN_SHA="3f20c23c07facdbda2661c63a96d848f130531e8b0b8ec7d4d7f9f6b1e82e0a1"
+# Plugin 0.36.3 (main 132654e): proxy + company CA, --net-check, never-connected first run, web-result PII removal, Qwen held-call prompt.
+ACP_PIN_GOVERN_REF="132654ec538a725d8cc729ecf3fc9b9420604ee9"
+ACP_PIN_GOVERN_SHA="bc0c0d7356e26f7b4117406e531f4c938de6acd4cfbd51aa02e97bb204c3cc37"
 ACP_PIN_PI_REF="e27c427621c6a6c4948e95ca87cfd2c97c27c20d"
 ACP_PIN_PI_INDEX_SHA="cf8c50c0ed57c596f965be1a3f8a958d9a8b9b0dc9f8e1377e4286ca39e127c1"
 ACP_PIN_PRIME_REF="4043829b9acdaa2d258ca5237166fcc7910bfd14"
 ACP_PIN_PRIME_INDEX_SHA="d5090db76007e8ebb6f689ed2c7ee55a272fcdb0081617f0deb9c75d8957660d"
-ACP_PIN_GROK_REF="4710fc511d07346468758db780fafabf09cedede"
-ACP_PIN_GROK_HOOK_SHA="60b6fbe278066d6e7cdaaea77a353204756b06dd44816e649336e9888896d28c"
+# Grok Build plugin 0.2.1 (main 66dbfca): proxy + company CA. hooks/acp.json unchanged.
+ACP_PIN_GROK_REF="66dbfca11a3ee488b9c6ca0d0d40f0d56ad8f032"
+ACP_PIN_GROK_HOOK_SHA="c9ec2340fefb03ab078415f11cab626025112701fb3e27e00d0d2693a8e5fb12"
 ACP_PIN_GROK_JSON_SHA="7e5edd4a8615523548ce660d84fde45ef480ac26bda7fca53ecfd0bfcf011b27"
-ACP_PIN_AGY_REF="3fe9c68caa12ab5d37fcdc6f48ca6304cc0e04c7"
-ACP_PIN_AGY_HOOK_SHA="ef0e660b41a287f4da41a8770de757c4791dd089546f7ffbd9e85f9373acac8a"
+# Antigravity plugin 0.2.1 (main 9f4f797): proxy + company CA. hooks/acp.json unchanged.
+ACP_PIN_AGY_REF="9f4f797b2fa2fc85a69ff8d3d45ba98b3129c865"
+ACP_PIN_AGY_HOOK_SHA="b79627c4f2bae3131d1312b5d0b25f3e62b691e183f99cd816b8d27a57570573"
 ACP_PIN_AGY_JSON_SHA="41b5e3b56e2d4c5f7ff221213dba96df636c5bfebeb085b42db16a23e30008ae"
 
 # Path as the node binary can open it. Under Git Bash / MSYS2 / Cygwin, node
@@ -404,6 +417,316 @@ _acp_node_warn() {  # $1 = the second line
   echo "$1"
   echo "     runs on Node.js, which does not use your proxy or system certificate settings."
   echo "     What to do, and what to send your IT team: $ACP_IT_PAGE"
+}
+
+# macOS keeps its proxy in System Settings, which curl does not read. When
+# no proxy variable is set, a fixed HTTPS proxy from there is used for this
+# run's own requests. Nothing is saved at this point.
+# Prints http://host:port when the system has a fixed HTTPS proxy that applies to the host; prints nothing otherwise.
+# Returns 2 when there is none and the proxy comes from an automatic
+# configuration file. Only ever called with `||` after it.
+_acp_macos_proxy() {  # $1 = host (for example api.agenticcontrolplane.com); reads `scutil --proxy`
+  # Node runs scutil (stdin closed, 5 seconds at most), so a hung scutil
+  # cannot stall the install. Only the top-level dictionary is read: the
+  # nested __SCOPED__ block holds per-interface settings, not the ones in use.
+  node -e '
+    const host = String(process.argv[1] || "").toLowerCase();
+    let raw = "";
+    try { raw = require("child_process").execFileSync("scutil", ["--proxy"], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"] }); } catch {}
+    const top = {}, skip = [];
+    let depth = 0, inExceptions = false;
+    for (const line of String(raw).split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      if (t === "}") { depth -= 1; if (depth < 2) inExceptions = false; continue; }
+      if (depth === 0) { if (t.endsWith("{")) depth = 1; continue; }
+      const m = /^([^:]+?)\s*:\s*(.*)$/.exec(t);
+      if (!m) continue;
+      if (m[2].endsWith("{")) { if (depth === 1 && m[1] === "ExceptionsList") inExceptions = true; depth += 1; continue; }
+      if (depth === 1) top[m[1]] = m[2];
+      else if (depth === 2 && inExceptions) skip.push(m[2].toLowerCase());
+    }
+    // An exception is an exact name, or *.suffix for every name under it.
+    const excepted = skip.some((e) => e === host || (e.startsWith("*.") && e.length > 2 && host.endsWith(e.slice(1))))
+      || (top.ExcludeSimpleHostnames === "1" && !host.includes("."));
+    const name = top.HTTPSProxy || "";
+    const port = top.HTTPSPort || "";
+    const fixed = top.HTTPSEnable === "1" && /^[A-Za-z0-9.-]+$/.test(name) && /^[0-9]{1,5}$/.test(port) && Number(port) >= 1 && Number(port) <= 65535;
+    if (fixed && !excepted) process.stdout.write("http://" + name + ":" + Number(port));
+    else if (top.ProxyAutoConfigEnable === "1") process.exitCode = 2;
+  ' "$1" 2>/dev/null </dev/null
+}
+# The proxy found above, as http://host:port, or empty. It is given to this
+# run's own curl requests only (the curl function below), not exported:
+# the harnesses and the hook this run starts do not inherit it.
+_ACP_SYS_PROXY=""
+_ACP_PAC=false
+if [ "$LOCAL_MODE" = false ] && command -v scutil > /dev/null 2>&1 \
+  && [ -z "${HTTPS_PROXY+x}${https_proxy+x}${ALL_PROXY+x}${all_proxy+x}" ]; then
+  _acp_px_host="${API_BASE#*://}"
+  _acp_px_host="${_acp_px_host%%[/?#]*}"
+  case "$_acp_px_host" in *:*) _acp_px_host="${_acp_px_host%:*}" ;; esac
+  _acp_px_rc=0
+  _ACP_SYS_PROXY="$(_acp_macos_proxy "$_acp_px_host")" || _acp_px_rc=$?
+  _acp_px_show="${_ACP_SYS_PROXY#http://}"
+  case "$_acp_px_show" in ''|"$_ACP_SYS_PROXY"|*[!A-Za-z0-9.:-]*) _ACP_SYS_PROXY="" ;; esac
+  if [ -n "$_ACP_SYS_PROXY" ] && command -v curl > /dev/null 2>&1; then
+    # Whether the proxy applies is decided per host (the exceptions list),
+    # once per host per run: ;host=1; uses it, ;host=0; does not.
+    _ACP_PX_HOSTS=";$_acp_px_host=1;"
+    curl() {
+      local _a _h=""
+      for _a in "$@"; do
+        case "$_a" in http://*|https://*) _h="${_a#*://}"; _h="${_h%%[/?#]*}"; _h="${_h%:*}"; break ;; esac
+      done
+      case "$_h" in ''|*[!A-Za-z0-9.-]*) command curl "$@"; return ;; esac
+      case "$_ACP_PX_HOSTS" in
+        *";$_h=1;"*|*";$_h=0;"*) ;;
+        *) if [ -n "$(_acp_macos_proxy "$_h" || true)" ]; then _ACP_PX_HOSTS="$_ACP_PX_HOSTS$_h=1;"; else _ACP_PX_HOSTS="$_ACP_PX_HOSTS$_h=0;"; fi ;;
+      esac
+      case "$_ACP_PX_HOSTS" in
+        *";$_h=1;"*) HTTPS_PROXY="$_ACP_SYS_PROXY" https_proxy="$_ACP_SYS_PROXY" command curl "$@" ;;
+        *) command curl "$@" ;;
+      esac
+    }
+    echo "  Using your system proxy for this install: $_acp_px_show"
+  elif [ "$_acp_px_rc" = 2 ]; then
+    _ACP_PAC=true
+    _acp_note pac 1
+  fi
+fi
+
+# Writes ~/.acp/network.json, the file the hook reads its proxy and its
+# extra certificates from. A file a person wrote, or one that cannot be
+# read, is never touched: that prints user_file. Otherwise, by $4:
+#   check  writes nothing; prints installer_file (one the installer wrote
+#          earlier is there), installer_file_ca (and its caFile is $2),
+#          or none
+#   clear  removes an installer-written file; prints cleared or none
+#   write  prints proxy, ca or proxy+ca (written), or none
+# Never fails.
+_acp_net_file() {  # $1 = proxy or empty, $2 = certificate file or empty, $3 = source, $4 = check|clear|write
+  node -e '
+    const fs = require("fs"), path = require("path");
+    const [file, proxyArg, caArg, source, mode] = process.argv.slice(1);
+    const main = () => {
+      let there = false, cur = null;
+      try { fs.lstatSync(file); there = true; } catch {}
+      if (there) {
+        try { if (!fs.lstatSync(file).isSymbolicLink()) cur = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+        if (!cur || typeof cur !== "object" || typeof cur.source !== "string" || !cur.source.startsWith("installer:")) return "user_file";
+      }
+      if (mode === "check") return !there ? "none" : (caArg && cur.caFile === caArg ? "installer_file_ca" : "installer_file");
+      if (mode === "clear") { if (!there) return "none"; fs.unlinkSync(file); return "cleared"; }
+      if (mode !== "write") return "none";
+      const proxy = /^http:\/\/[A-Za-z0-9.-]+:[0-9]{1,5}$/.test(proxyArg) ? proxyArg : null;
+      const caFile = caArg && path.isAbsolute(caArg) ? caArg : null;
+      if (!proxy && !caFile) return "none";
+      if (!/^installer:(macos|linux)$/.test(source)) return "none";
+      const writtenAt = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+      const tmp = file + ".tmp";
+      try { fs.unlinkSync(tmp); } catch {}
+      fs.writeFileSync(tmp, JSON.stringify({ proxy, caFile, source, writtenAt }) + "\n", { mode: 0o600, flag: "wx" });
+      try { fs.chmodSync(tmp, 0o600); } catch {}
+      fs.renameSync(tmp, file);
+      return proxy && caFile ? "proxy+ca" : proxy ? "proxy" : "ca";
+    };
+    process.stdout.write(main());
+  ' "$(_acp_np "$CONFIG_DIR/network.json")" "$1" "$2" "$3" "$4" 2>/dev/null || true
+}
+# Node.js cannot reach ACP but curl can. Save what the hook needs to get
+# through (the system proxy found above, and the certificates this company
+# installed), then ask the hook itself to try again. This only reads: no
+# certificate is added to or removed from any keychain or system store,
+# and nothing is written outside ~/.acp. Never fails: an error means
+# nothing was found. Sets _ACP_NODE_NET2 to ok, unsupported (this hook
+# cannot check yet) or an error code, and _ACP_NET_WRITTEN.
+_ACP_NODE_NET2=""
+_ACP_NET_WRITTEN=false
+# Linux system certificate bundles, one path per line, in the order they
+# are tried. ACP_CA_BUNDLES (one path) replaces the list only when ACP
+# itself is on this machine (an API address on 127.0.0.1 or localhost, as
+# in the sandbox tests); a customer's install always uses the fixed list.
+_acp_ca_bundles() {
+  # The host is exactly 127.0.0.1 or localhost: a port is digits only, and
+  # only a path may follow (so "127.0.0.1:@other.host" is not local).
+  local local_re='^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$'
+  if [[ "$API_BASE" =~ $local_re ]] && [ -n "${ACP_CA_BUNDLES:-}" ]; then
+    printf '%s\n' "$ACP_CA_BUNDLES"; return 0
+  fi
+  printf '%s\n' /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem
+}
+_acp_net_setup() {
+  local proxy="$_ACP_SYS_PROXY" ca_file="" source="installer:linux" want_ca=false count="" bundle="" kind="" owned=false pem_ok=true looked=false keep_pair=false
+  local net_res="" ca_untrusted=0 ca_failed=0
+  local nl=$'\n' pem="$CONFIG_DIR/corp-ca.pem"
+  _ACP_NODE_NET2=""
+  _ACP_NET_WRITTEN=false
+  if command -v security > /dev/null 2>&1; then source="installer:macos"; fi
+  # Certificates are looked for when a proxy was found, or when Node.js
+  # said it does not trust the certificate this network presents.
+  case "$ACP_NODE_NET" in
+    UNABLE_TO_GET_ISSUER_CERT_LOCALLY|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|CERT_UNTRUSTED) want_ca=true ;;
+  esac
+  if [ -n "$proxy" ]; then want_ca=true; fi
+  kind="$(_acp_net_file "" "$(_acp_np "$pem")" "$source" check)"
+  case "$kind" in installer_file|installer_file_ca) owned=true ;; esac
+  # corp-ca.pem is the installer's to replace or remove only when there is
+  # none yet, or when an installer-written network.json names it.
+  if [ "$kind" != installer_file_ca ] && { [ -e "$pem" ] || [ -L "$pem" ]; }; then pem_ok=false; fi
+  if [ "$kind" = user_file ]; then
+    # A person's own settings: nothing is read or written beside them.
+    _acp_note net user_file
+  else
+    if [ "$want_ca" = true ] && [ "$source" = "installer:macos" ] && [ "$pem_ok" = false ]; then
+      # A corp-ca.pem that is not the installer's: left alone, not read.
+      _acp_note ca user_file
+    elif [ "$want_ca" = true ] && [ "$source" = "installer:macos" ]; then
+      looked=true
+      # The System keychain is where an admin or device management puts
+      # company roots; Apple's built-in roots are not in it. Candidates: CA
+      # certificates inside their validity dates, each once. Kept: those
+      # this Mac itself trusts for TLS servers, 50 at most. A certificate
+      # stored there only for Wi-Fi or VPN, or marked "Never Trust", is not
+      # kept. Node runs security (stdin closed, no network fetches, 20
+      # seconds at most for the whole step), so a hung keychain read or
+      # trust check cannot stall the install.
+      net_res="$(node -e '
+        const fs = require("fs"), crypto = require("crypto"), cp = require("child_process"), os = require("os"), path = require("path");
+        const file = process.argv[1], t0 = Date.now(), budget = 20000;
+        let raw = "";
+        // A non-zero exit, a timeout or a failure to start prints "error":
+        // that is not "no certificates", and nothing is written or removed.
+        try { raw = cp.execFileSync("security", ["find-certificate", "-a", "-p", "/Library/Keychains/System.keychain"], { encoding: "utf8", timeout: budget, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }); }
+        catch { process.stdout.write("error"); process.exit(0); }
+        const now = Date.now(), seen = new Set(), cand = [];
+        for (const pem of raw.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || []) {
+          try {
+            const c = new crypto.X509Certificate(pem);
+            if (c.ca !== true) continue;
+            if (!(Date.parse(c.validFrom) <= now && now <= Date.parse(c.validTo))) continue;
+            if (seen.has(c.fingerprint256)) continue;
+            seen.add(c.fingerprint256);
+            cand.push(pem.trim() + "\n");
+          } catch {}
+        }
+        // The Mac evaluates each candidate under its TLS server policy
+        // (verify-cert -p ssl; -L: no fetching of missing issuers; no -R,
+        // so no revocation lookups). A CA evaluated on its own always
+        // fails the checks made only on a server certificate (its key
+        // usage and validity length). Trusted: those are the only failures,
+        // so the chain ends at a root this Mac trusts for TLS. Any other
+        // failure (AnchorTrusted, MissingIntermediate, a denied or
+        // restricted trust setting) or a result not understood: not kept.
+        const leafOnly = new Set(["ServerAuthEKU", "OtherTrustValidityPeriod", "SystemTrustValidityPeriod", "ValidityPeriodMaximums", "StatusCodes"]);
+        const judge = (r) => {
+          if (!r || r.error || r.signal) return null;
+          if (r.status === 0) return true;
+          const out = String(r.stdout || "") + "\n" + String(r.stderr || "");
+          const v = /TrustResultValue = (\d+);/.exec(out), at = out.indexOf("TrustResultDetails = ");
+          if (!v || at < 0) return null;
+          if (!["1", "4", "5"].includes(v[1])) return false;
+          const i = out.indexOf("(", at);
+          if (i < 0) return null;
+          let j = i, depth = 0;
+          for (; j < out.length; j++) { if (out[j] === "(") depth++; else if (out[j] === ")" && --depth === 0) break; }
+          const keys = out.slice(i, j).match(/[A-Za-z]+(?= = )/g) || [];
+          return keys.length > 0 && keys.every((k) => leafOnly.has(k));
+        };
+        const keep = [];
+        let untrusted = 0, failed = 0, dir = "";
+        if (cand.length) {
+          try { dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-ca-")); } catch { process.stdout.write("error"); process.exit(0); }
+        }
+        for (let i = 0; i < cand.length && keep.length < 50; i++) {
+          const left = budget - (Date.now() - t0);
+          // Out of time: the rest count as checks that could not run.
+          if (left < 250) { failed += cand.length - i; break; }
+          let r = null;
+          try {
+            const f = path.join(dir, i + ".pem");
+            fs.writeFileSync(f, cand[i], { mode: 0o600 });
+            r = cp.spawnSync("security", ["verify-cert", "-c", f, "-p", "ssl", "-L", "-v"], { encoding: "utf8", timeout: Math.min(5000, left), maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+          } catch {}
+          const ok = judge(r);
+          if (ok === true) keep.push(cand[i]); else if (ok === false) untrusted++; else failed++;
+        }
+        if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} }
+        // Every trust check failed to run: that is not "none trusted".
+        if (failed && !keep.length && !untrusted) { process.stdout.write("error"); process.exit(0); }
+        if (keep.length) {
+          try { fs.unlinkSync(file); } catch {}
+          fs.writeFileSync(file, keep.join(""), { mode: 0o600, flag: "wx" });
+          try { fs.chmodSync(file, 0o600); } catch {}
+        }
+        process.stdout.write(keep.length + " " + untrusted + " " + failed);
+      ' "$(_acp_np "$pem")" 2>/dev/null </dev/null || true)"
+      count=error; ca_untrusted=0; ca_failed=0
+      case "$net_res" in
+        *[!0-9\ ]*|'') ;;
+        *) read -r count ca_untrusted ca_failed _ <<< "$net_res"
+           case "$count$ca_untrusted$ca_failed" in ''|*[!0-9]*) count=error ;; esac
+           if [ -z "$ca_untrusted" ] || [ -z "$ca_failed" ]; then count=error; fi ;;
+      esac
+      if [ "$count" = error ]; then
+        # The keychain could not be read: an earlier pair stays as it is,
+        # and this run does not count as having looked.
+        looked=false
+        count=keychain_error
+        if [ "$owned" = true ]; then keep_pair=true; fi
+      elif [ "$count" -gt 0 ] && [ -s "$pem" ]; then
+        ca_file="$(_acp_np "$pem")"
+      elif [ "$kind" = installer_file_ca ] && [ -f "$pem" ] && [ ! -L "$pem" ]; then
+        # None now: an older installer-written certificate file goes.
+        rm -f "$pem" 2>/dev/null || true
+      fi
+      _acp_note ca "$count"
+      # Candidates left out: not trusted for TLS, or their check did not run.
+      if [ "$count" != keychain_error ] && [ "$ca_untrusted" -gt 0 ]; then _acp_note ca_untrusted "$ca_untrusted"; fi
+      if [ "$count" != keychain_error ] && [ "$ca_failed" -gt 0 ]; then _acp_note ca_check_failed "$ca_failed"; fi
+    elif [ "$want_ca" = true ]; then
+      looked=true
+      # Linux: the system bundle is named, not copied, and only when
+      # Node.js reaches ACP with it.
+      while IFS= read -r bundle; do
+        if [ -n "$bundle" ] && [ -f "$bundle" ]; then
+          if [ "$(export NODE_EXTRA_CA_CERTS="$(_acp_np "$bundle")"; _acp_node_probe </dev/null || true)" = ok ]; then
+            ca_file="$(_acp_np "$bundle")"
+            _acp_note ca bundle
+          else
+            _acp_note ca 0
+          fi
+          break
+        fi
+      done <<< "$(_acp_ca_bundles)"
+    fi
+    if [ "$keep_pair" = true ]; then
+      : # the keychain could not be read: the earlier files stay untouched
+    elif [ -n "$proxy" ] || [ -n "$ca_file" ]; then
+      kind="$(_acp_net_file "$proxy" "$ca_file" "$source" write)"
+      case "$kind" in
+        proxy|ca|proxy+ca) _ACP_NET_WRITTEN=true; _acp_note net "$kind" ;;
+        user_file) _acp_note net user_file ;;
+      esac
+    elif [ "$owned" = true ] && [ "$looked" = true ]; then
+      # Looked again and found nothing: an older installer-written file
+      # would only point the hook at stale settings.
+      kind="$(_acp_net_file "" "" "$source" clear)"
+      if [ "$kind" = cleared ]; then _acp_note net cleared; fi
+    fi
+  fi
+  # Ask the hook's own network code, which reads the file. The system proxy
+  # was never exported, so the hook sees only what it will have later.
+  if grep -qF -e '--net-check' "$CONFIG_DIR/govern.mjs" 2>/dev/null; then
+    _ACP_NODE_NET2="$(node "$(_acp_np "$CONFIG_DIR/govern.mjs")" --net-check 2>/dev/null </dev/null || true)"
+    # It prints one line; only the first is read.
+    _ACP_NODE_NET2="${_ACP_NODE_NET2%%"$nl"*}"
+    _ACP_NODE_NET2="$(printf '%s' "$_ACP_NODE_NET2" | LC_ALL=C tr -cd 'A-Za-z0-9_' | cut -c1-40)"
+    if [ -z "$_ACP_NODE_NET2" ]; then _ACP_NODE_NET2="no_output"; fi
+  else
+    _ACP_NODE_NET2="unsupported"
+  fi
+  _acp_note node_net2 "$_ACP_NODE_NET2"
 }
 
 # sha256 of a file on stdout; empty (and nonzero) when no tool is available.
@@ -2067,7 +2390,7 @@ function firstSubcommand(args) {
 // A compound command classifies by its MOST PRIVILEGED segment, and decide()
 // policy-checks EVERY segment (strictest verdict wins) — classifying by the
 // first segment let `true && gcloud …` run under Bash.true. Rank
-// mirrors the gateway's fix for this class of bypass: benign
+// mirrors the gateway's fix for this class: benign
 // navigational bins lose to unknown bins, which lose to privileged bins.
 
 /** Benign / navigational binaries — never the interesting part of a
@@ -2150,13 +2473,31 @@ function bashUnits(toolName, toolInput) {
  * by a Bash.unknown rule, still falls back to "Bash" in the policy walk, and
  * honestly labeled as unparsed in the audit line rather than silently benign.
  */
+const HEREDOC_DELIM_RE = /<<(?!<)-?\s*(?:"([A-Za-z_][\w-]*)"|'([A-Za-z_][\w-]*)'|\\?([A-Za-z_][\w-]*))/g;
+/** Drop heredoc terminator lines (`EOF`) from stripped text: stripDataHeredocs
+ *  keeps them so its output still pairs, but for classification they are
+ *  not commands. `raw` is the original text the delimiters come from. */
+function stripHeredocTerminators(stripped, raw) {
+  if (!raw.includes("<<")) return stripped;
+  const delims = new Set();
+  let m;
+  HEREDOC_DELIM_RE.lastIndex = 0;
+  while ((m = HEREDOC_DELIM_RE.exec(raw)) !== null) delims.add(m[1] || m[2] || m[3]);
+  if (!delims.size) return stripped;
+  return stripped.split("\n").filter((l) => !delims.has(l.trim())).join("\n");
+}
+
 export function classifyTool(toolName, toolInput) {
   const name = String(toolName || "");
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
 
   if (name === "Bash" || name === "run_terminal_cmd" || name === "shell") {
     const cmd = String(input.command || input.cmd || "");
-    const units = commandUnits(cmd);
+    // A heredoc body written to a file is data, not a command line: a
+    // `cat > deploy.ps1 <<'EOF' … Remove-Item … EOF` is Bash.cat, the same
+    // class the gateway gives it. The
+    // terminator line is dropped too — a lone `EOF` is not a command.
+    const units = commandUnits(stripHeredocTerminators(stripDataHeredocs(cmd), cmd));
     if (!units.length) return cmd.trim() ? "Bash.unknown" : "Bash";
     let best = units[0];
     for (const u of units) if (privilegeRank(u.bin) > privilegeRank(best.bin)) best = u;
@@ -2438,7 +2779,7 @@ export function candidates(key) {
 }
 
 const VALID = new Set(["allow", "ask", "deny"]);
-// ── Destructive floor (ask-level) ──────────────────────────
+// ── Destructive floor (ask-level) ──
 // One rung below the hardline floor: things a human always wants to be asked
 // about, in every mode — a force push, destructive SQL handed to a database
 // client, a remote download piped into a shell, a recursive delete outside
@@ -2599,12 +2940,178 @@ export function destructiveFloor(toolName, toolInput, context) {
   }
   for (const t of texts) {
     const stripped = stripDataHeredocs(t);
-    // Quoted spans with whitespace are prose, not commands.
-    const masked = stripped.replace(/'[^']*\s[^']*'/g, "''").replace(/"[^"]*\s[^"]*"/g, '""');
+    const masked = maskQuotedProse(stripped);
     if (FORCE_PUSH_RE.test(masked)) return "force-pushes over shared git history";
     if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
+  }
+  return null;
+}
+
+/** Blank quoted spans that contain whitespace — prose, not commands — in
+ *  one left-to-right scan that pairs quotes the way the shell does. The
+ *  global-regex version paired a CLOSING quote with the next opening one:
+ *  in `A="x"; rm -rf "/"` it masked `; rm -rf ` as prose and the command
+ *  between two short quoted arguments vanished from the floor's view.
+ */
+export function maskQuotedProse(s) {
+  let out = "";
+  for (let i = 0; i < s.length; ) {
+    const ch = s[i];
+    if (ch !== "'" && ch !== '"') { out += ch; i++; continue; }
+    let j = i + 1;
+    while (j < s.length && !(s[j] === ch && s[j - 1] !== "\\")) j++;
+    const inner = s.slice(i + 1, j);
+    if (j >= s.length) { out += ch + inner; break; }
+    out += /\s/.test(inner) ? ch + ch : ch + inner + ch;
+    i = j + 1;
+  }
+  return out;
+}
+
+// ── Uninstall floor (ask-level) ─────────────
+// Easy for the human, not for the agent. A human typing `acp-uninstall` in
+// a terminal never passes through this hook. An AGENT removing ACP asks —
+// and the OFFLINE floor is the one that matters most here: an outage, or
+// deleting the key first, must not be the uninstall path. Three shapes:
+//   (a) the sanctioned uninstaller: `acp-uninstall` / `acp-uninstall.cmd`
+//       in command position, or a shell/pwsh running the cached copy;
+//   (b) fetching the hosted uninstaller (curl/wget/irm/iwr/Invoke-*);
+//   (c) a recursive delete aimed at `.acp`, or at a VARIABLE in a payload
+//       that also names `.acp` — the 2026-09-17 removal bound the path two
+//       statements earlier (`$acp = Join-Path $env:USERPROFILE '.acp'`)
+//       and deleted `$acp`; no per-segment verb+path rule can see that.
+// Same fixtures as the gateway's floor, so an offline call and a governed
+// call agree.
+
+// Mirrors the gateway's classifier: same regexes, same
+// per-statement variable rule, so an offline call and a governed call agree.
+const UNINSTALL_WRAPPER = String.raw`(?:(?:sudo|doas|env|nice|nohup|setsid|stdbuf|timeout|time|command|builtin)\s+(?:-\S+\s+)*)*`;
+// `command acp-uninstall`, `npx acp-uninstall`, and a QUOTED full path
+// (`"$HOME/.acp/bin/acp-uninstall"`) are still the uninstaller in command position.
+const UNINSTALL_CMD_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:(?:npx|pnpx|bunx)\s+(?:-\S+\s+)*)?['"]?(?:\S*[/\\])?acp-uninstall(?:\.cmd)?(?=['"\s;&|)]|$)`,
+  "m",
+);
+// The cached uninstaller run by a launcher (`bash …`, `bash < …`, `source …`,
+// `. …`, PowerShell's `& "…\uninstall.ps1"`) …
+const UNINSTALL_SCRIPT_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:(?:(?:ba|z|da|k)?sh|pwsh|powershell)(?:\.exe)?\b|source\b|\.(?=\s)|&(?=\s))[^\n;|&]*?[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b`,
+  "im",
+);
+// … or executed directly (`~/.acp/uninstall.sh`).
+const UNINSTALL_SCRIPT_DIRECT_RE = /(?:^|[;&|]\s*|\$\(\s*)['"]?\S*[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b/im;
+const UNINSTALL_FETCH_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*?agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/i;
+// `find ~/.acp -delete` / `find ~ -name .acp -exec rm -rf {} +`.
+const FIND_DELETE_RE = /\bfind\b[^\n;|&]*?[\s'"/\\]\.acp(?![\w.-])[^\n;|&]*?\s(?:-delete\b|-exec\s+(?:\S*[/\\])?(?:rm|rmdir|unlink)\b)/i;
+// Inline scripts are quoted spans with whitespace (blanked by the prose
+// mask): scan the RAW literal for a tree-delete call naming .acp.
+const SCRIPT_LITERAL_RE = /\b(?:python\d?(?:\.\d+)?|node|ruby|perl)\b[^\n]*?\s-[a-zA-Z]*[ce]\s+(['"])([\s\S]*?)\1/gi;
+const SCRIPT_DELETE_CALL_RE = /\b(?:rmtree|rmSync|rmdirSync|rm_rf|rm_r|remove_tree|rimraf|removeSync|remove_dir_all)\b/;
+const SCRIPT_ACP_RE = /[/\\'"]\.acp(?![\w.-])/;
+// Turning the plugin off is the other exit.
+const PLUGIN_DISABLE_RE = new RegExp(
+  String.raw`(?:^|[;&|]\s*|\$\(\s*)${UNINSTALL_WRAPPER}(?:\S*[/\\])?claude(?:\.cmd|\.exe)?\s+plugins?\s+(?:disable|uninstall|remove|rm)\b[^\n;|&]*?(?:\s|['"])(?:agentic-control-plane|acp)(?![\w-])`,
+  "im",
+);
+// Any recursive-delete statement, POSIX / PowerShell / cmd.exe (`rd /s`).
+const RECURSIVE_DELETE_RE = /\b(?:remove-item|ri|rm|del|erase|rd|rmdir)\b([^\n;|&]*)/gi;
+const RECURSE_FLAG_RE = /\s(?:-(?!force\b)(?:recurse|[a-z]{0,3}r[a-z]{0,3})|\/s)(?=\s|$)/i;
+const VAR_OPERAND_RE = /(?:^|\s|\(|["'])(?:\$(?:\{|env:|[A-Za-z_])|%[A-Za-z_]\w*%)/;
+// `.acp` as a path component: NOT continued by a name character, so
+// `.acp;` / `.acp&` / `.acp,` are the dir; `.acpx`, `.acp-cache` are not.
+const ACP_DIR_MENTION_RE = /(?:^|[\s\\/'"(=])\.acp(?![\w.-])/m;
+const SEGMENT_SPLIT_RE = /(\n|;|&&|\|\||\||&)/;
+const ASSIGN_RE = /(?:^|[\s(;{])(?:(?:export|declare|local|readonly|typeset|set)\s+(?:-\w+\s+)*)?\$?(?:env:)?([A-Za-z_]\w*)\s*=(?!=)/gi;
+const LOOP_BIND_RE = /\b(?:for|foreach)\s*\(?\s*\$?([A-Za-z_]\w*)\s+in\b/gi;
+const VAR_REF_RE = /\$\{?(?:env:)?([A-Za-z_]\w*)|%([A-Za-z_]\w*)%/g;
+const PS_SHAPE_RE = /\$env:[A-Za-z_]\w*|\[[A-Za-z][\w.]*\]::|\s-ErrorAction\b|\b(?:Join-Path|Remove-Item|Write-Host|Test-Path|Get-ChildItem|Get-Content|Set-Content|Out-File|New-Item|Copy-Item|Move-Item|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|Start-Process)\b/i;
+// PowerShell's `-Command`/`-c` string is a launder the same way `sh -c` is.
+const PWSH_COMMAND_RE = /\b(?:powershell|pwsh)(?:\.exe)?\b[^'"\n;|&]*?\s-(?:c|command)\s+(['"])([\s\S]*?)\1/gi;
+
+/** Drop `# …` comments (a `#` at line start or after whitespace). Apply
+ *  AFTER the quote mask so a `#` inside a short quoted operand survives. */
+export function stripShellComments(s) {
+  return s.includes("#") ? s.replace(/(^|\s)#[^\n]*/g, "$1") : s;
+}
+
+function referencesVar(text, names) {
+  if (!names.size) return false;
+  VAR_REF_RE.lastIndex = 0;
+  let m;
+  while ((m = VAR_REF_RE.exec(text)) !== null) {
+    if (names.has((m[1] || m[2] || "").toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** The variable rule, per statement: a recursive delete of `$var` fires only
+ *  when its OWN segment names `.acp`, or `$var` was bound to a `.acp` path in
+ *  an earlier segment, or the operand arrives by pipeline from a segment
+ *  that names `.acp`. */
+function recursiveDeleteOfAcp(masked) {
+  const parts = masked.split(SEGMENT_SPLIT_RE);
+  const acpVars = new Set();
+  let prevMentions = false;
+  for (let i = 0; i < parts.length; i += 2) {
+    const seg = parts[i];
+    const sep = i > 0 ? parts[i - 1] : "";
+    const mentions = ACP_DIR_MENTION_RE.test(seg) || referencesVar(seg, acpVars);
+    if (mentions) {
+      let b;
+      ASSIGN_RE.lastIndex = 0;
+      while ((b = ASSIGN_RE.exec(seg)) !== null) acpVars.add(b[1].toLowerCase());
+      LOOP_BIND_RE.lastIndex = 0;
+      while ((b = LOOP_BIND_RE.exec(seg)) !== null) acpVars.add(b[1].toLowerCase());
+    }
+    const piped = sep === "|" && prevMentions;
+    prevMentions = mentions;
+    RECURSIVE_DELETE_RE.lastIndex = 0;
+    let m;
+    while ((m = RECURSIVE_DELETE_RE.exec(seg)) !== null) {
+      const args = m[1] || "";
+      if (!RECURSE_FLAG_RE.test(args)) continue;
+      if (ACP_DIR_MENTION_RE.test(args) || piped) return true;
+      if (VAR_OPERAND_RE.test(args) && (mentions || referencesVar(args, acpVars))) return true;
+    }
+  }
+  return false;
+}
+
+/** Ask-level floor for an agent-initiated ACP removal: the label, or null. */
+export function uninstallFloor(toolName, toolInput) {
+  const name = String(toolName || "");
+  if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
+  const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
+  const cmd = String(input.command || input.cmd || "");
+  if (!cmd) return null;
+  const texts = [cmd];
+  for (const seg of splitSegments(cmd)) {
+    const { bin, args } = parseCommand(seg);
+    const inner = innerShellCommand(bin, args);
+    if (inner) texts.push(inner);
+  }
+  let m;
+  PWSH_COMMAND_RE.lastIndex = 0;
+  while ((m = PWSH_COMMAND_RE.exec(cmd)) !== null) texts.push(m[2]);
+  // Heredoc bodies and comments do not make a line PowerShell.
+  const pwsh = PS_SHAPE_RE.test(stripShellComments(maskQuotedProse(stripDataHeredocs(cmd))));
+  for (const t of texts) {
+    const masked = stripShellComments(maskQuotedProse(stripDataHeredocs(t)));
+    if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
+      return "runs the ACP uninstaller";
+    }
+    if (UNINSTALL_FETCH_RE.test(masked)) return "fetches the ACP uninstaller";
+    if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
+    if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
+      return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
+    }
+    SCRIPT_LITERAL_RE.lastIndex = 0;
+    let s;
+    while ((s = SCRIPT_LITERAL_RE.exec(t)) !== null) {
+      if (SCRIPT_DELETE_CALL_RE.test(s[2]) && SCRIPT_ACP_RE.test(s[2])) return "removes the ACP directory (script)";
+    }
   }
   return null;
 }
@@ -2639,7 +3146,7 @@ export function decide(toolName, toolInput, policy, context) {
 
   // EVERY unit of a compound command is policy-checked, and the strictest
   // matched rule wins (deny > ask > allow) — so `true && gcloud …` cannot
-  // slip a gcloud rule behind a benign first segment (#18).
+  // slip a gcloud rule behind a benign first segment.
   const units = bashUnits(toolName, toolInput);
   const keys = units && units.length ? [...new Set(units.map(unitKey))] : [key];
   let hit = null;
@@ -2659,6 +3166,16 @@ export function decide(toolName, toolInput, policy, context) {
         return { decision: def, reason: `local policy: default → ${def}`, source: "default", classified: key, contextGuard: shadow };
       })();
 
+  // Uninstall floor: an agent removing ACP
+  // asks, in every mode — a policy allow cannot loosen it. Checked before
+  // the destructive floor so the human reads what is actually happening
+  // ("removes ACP") rather than the generic shape ("pipes a download").
+  if (result.decision === "allow") {
+    const exit = uninstallFloor(toolName, toolInput);
+    if (exit) {
+      return { decision: "ask", reason: `uninstall floor: ${exit}`, source: "uninstall-floor", classified: key, contextGuard: shadow, floor: exit };
+    }
+  }
   // Destructive floor: tightens an allow to ask in every mode. A
   // policy deny or ask already stands; a policy allow cannot loosen it.
   if (result.decision === "allow") {
@@ -5054,11 +5571,25 @@ if [ "$KEY_SEEN" = true ]; then
     -H "Authorization: Bearer $ACP_KEY" \
     "$API_BASE/api/v1/runs?window=6h" 2>/dev/null || true)"
   if [ "$HTTP_CODE" = "200" ] && [ "$ACP_NODE_NET" != ok ]; then
+    # The key is good, but Node.js did not get through: save the proxy and
+    # the company certificates for the hook, and check again through it.
+    _acp_net_setup
+  fi
+  if [ "$HTTP_CODE" = "200" ] && [ "$ACP_NODE_NET" != ok ] && [ "$_ACP_NODE_NET2" != ok ]; then
     # The key is good, but the hook would not get through: say so, and do
     # not claim a first call.
     ACP_NODE_UNREACHABLE=true
     _acp_node_warn "     curl can reach ACP from here, so your key is saved and valid. The ACP hook"
+    if [ "$_ACP_NET_WRITTEN" = true ]; then
+      echo "     ACP saved what it found to ~/.acp/network.json; see the page above for the next step."
+    fi
+    if [ "$_ACP_PAC" = true ]; then
+      echo "     This Mac gets its proxy from an automatic configuration file, which ACP cannot read. Set HTTPS_PROXY for your agent."
+    fi
   elif [ "$HTTP_CODE" = "200" ]; then
+    if [ "$_ACP_NODE_NET2" = ok ] && [ "$_ACP_NET_WRITTEN" = true ]; then
+      echo "  ${C_GREEN}✓${C_RESET} Your network needs a proxy or a company certificate for Node.js. ACP saved the settings to ~/.acp/network.json so its hook can connect."
+    fi
     # First GOVERNED call, through the real hook path (node + govern.mjs +
     # gateway + audit log). Distinguishes "installed and idle" from "hook
     # broken" server-side, and the user's dashboard gets its first row.
