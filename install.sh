@@ -336,13 +336,13 @@ ACP_PIN_PI_REF="e27c427621c6a6c4948e95ca87cfd2c97c27c20d"
 ACP_PIN_PI_INDEX_SHA="cf8c50c0ed57c596f965be1a3f8a958d9a8b9b0dc9f8e1377e4286ca39e127c1"
 ACP_PIN_PRIME_REF="4043829b9acdaa2d258ca5237166fcc7910bfd14"
 ACP_PIN_PRIME_INDEX_SHA="d5090db76007e8ebb6f689ed2c7ee55a272fcdb0081617f0deb9c75d8957660d"
-# Grok Build plugin 0.2.1 (main 66dbfca): proxy + company CA. hooks/acp.json unchanged.
-ACP_PIN_GROK_REF="66dbfca11a3ee488b9c6ca0d0d40f0d56ad8f032"
-ACP_PIN_GROK_HOOK_SHA="c9ec2340fefb03ab078415f11cab626025112701fb3e27e00d0d2693a8e5fb12"
+# Grok Build plugin 0.3.0 (main 00e271e): proxy + company CA, never-connected first run. hooks/acp.json unchanged.
+ACP_PIN_GROK_REF="00e271ee090ad84e8ca47932bc092b33c7c644de"
+ACP_PIN_GROK_HOOK_SHA="ab14569ee1d49615d2e6760a1030f316ae03ec6c4b8914a04a545c89248f094f"
 ACP_PIN_GROK_JSON_SHA="7e5edd4a8615523548ce660d84fde45ef480ac26bda7fca53ecfd0bfcf011b27"
-# Antigravity plugin 0.2.1 (main 9f4f797): proxy + company CA. hooks/acp.json unchanged.
-ACP_PIN_AGY_REF="9f4f797b2fa2fc85a69ff8d3d45ba98b3129c865"
-ACP_PIN_AGY_HOOK_SHA="b79627c4f2bae3131d1312b5d0b25f3e62b691e183f99cd816b8d27a57570573"
+# Antigravity plugin 0.3.0 (main 70d343f): proxy + company CA, never-connected first run. hooks/acp.json unchanged.
+ACP_PIN_AGY_REF="70d343f85aa68954d5acd1bfa771d65e0d241059"
+ACP_PIN_AGY_HOOK_SHA="11430308aebe94f79dbe97ea736fb0ad093b2ec179522c468869553194e359a7"
 ACP_PIN_AGY_JSON_SHA="41b5e3b56e2d4c5f7ff221213dba96df636c5bfebeb085b42db16a23e30008ae"
 
 # Path as the node binary can open it. Under Git Bash / MSYS2 / Cygwin, node
