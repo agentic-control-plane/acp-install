@@ -329,9 +329,9 @@ fi
 # and paste the digest. Hook fixes now reach machines with the installer
 # release (or `acp-update`, which re-runs this installer), not on every push.
 ACP_PIN_GOVERN_REPO="claude-code-acp-plugin"
-# Plugin 0.36.3 (main 132654e): proxy + company CA, --net-check, never-connected first run, web-result PII removal, Qwen held-call prompt.
-ACP_PIN_GOVERN_REF="132654ec538a725d8cc729ecf3fc9b9420604ee9"
-ACP_PIN_GOVERN_SHA="bc0c0d7356e26f7b4117406e531f4c938de6acd4cfbd51aa02e97bb204c3cc37"
+# Plugin 0.36.4 (main 61a075d): Claude Code cloud routines run as unattended; offline floors deny in unattended runs.
+ACP_PIN_GOVERN_REF="61a075d5481c3de65ae0580965d9dfed9c5542a1"
+ACP_PIN_GOVERN_SHA="794c173729c6c0afcb7ae6ab167619449111b74eb9b50e3b9980b56a9c9dcf47"
 ACP_PIN_PI_REF="e27c427621c6a6c4948e95ca87cfd2c97c27c20d"
 ACP_PIN_PI_INDEX_SHA="cf8c50c0ed57c596f965be1a3f8a958d9a8b9b0dc9f8e1377e4286ca39e127c1"
 ACP_PIN_PRIME_REF="4043829b9acdaa2d258ca5237166fcc7910bfd14"
@@ -3826,9 +3826,58 @@ if [ "$HAS_CLAUDE" = true ]; then
         if (c.mcpServers && c.mcpServers.acp) { delete c.mcpServers.acp; fs.writeFileSync(p, JSON.stringify(c, null, 2)); }
       " "$(_acp_np "$CLAUDE_JSON")"
     fi
-    # Say what happened, with the versions read back — never "auto-updating":
-    # Claude Code does not auto-update a third-party marketplace plugin, and
-    # this installer only just learned to (acp-install#64).
+    # >>> acp-plugin-autoupdate
+    # Keep the plugin current without anyone running a command. Claude Code
+    # leaves auto-update OFF for third-party marketplaces; the documented
+    # switch is `autoUpdate` on the marketplace's extraKnownMarketplaces
+    # entry in settings.json (code.claude.com/docs/en/plugins/loading.md,
+    # "When auto-update runs"). Only when the `acp` marketplace is registered
+    # from our GitHub repo — a fork, git URL or local directory is left as is,
+    # since declaring a different source makes Claude Code re-fetch it. An
+    # autoUpdate:false in settings or in known_marketplaces.json (the /plugin
+    # toggle) is kept. ACP_PLUGIN_AUTOUPDATE=0 opts out.
+    CLAUDE_PLUGIN_AUTOUPDATE=""
+    if [ "$CLAUDE_PLUGIN_MARKET_OK" = true ] && [ "${ACP_PLUGIN_AUTOUPDATE:-1}" != "0" ]; then
+      CLAUDE_PLUGIN_AUTOUPDATE="$(node -e "
+        const fs = require('fs');
+        const [p, known] = process.argv.slice(1);
+        const REPO = 'agentic-control-plane/claude-code-acp-plugin';
+        const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+        const isOff = (v) => v === false || v === 'false';
+        const out = (r) => { process.stdout.write(r); process.exit(0); };
+        let reg = null;
+        try { reg = JSON.parse(fs.readFileSync(known, 'utf8')); } catch {}
+        const k = isObj(reg) && isObj(reg.acp) ? reg.acp : null;
+        if (!k || !isObj(k.source) || k.source.source !== 'github' || k.source.repo !== REPO) out('skipped');
+        let src;
+        try { src = fs.readFileSync(p, 'utf8'); } catch { out('unreadable'); }
+        let s;
+        try { s = JSON.parse(src); } catch { out('unreadable'); }
+        if (!isObj(s)) out('unreadable');
+        if (s.extraKnownMarketplaces !== undefined && !isObj(s.extraKnownMarketplaces)) out('unreadable');
+        // Claude Code also reads update-disabling variables from settings env.
+        const truthy = (v) => v !== undefined && v !== null && v !== '' && v !== '0' && v !== 'false';
+        const envs = [process.env, isObj(s.env) ? s.env : {}];
+        const has = (n) => envs.some((e) => truthy(e[n]));
+        const blocked = ['DISABLE_AUTOUPDATER', 'DISABLE_UPDATES', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'].some(has) && !has('FORCE_AUTOUPDATE_PLUGINS');
+        const on = () => out(blocked ? 'on-blocked' : 'on');
+        const ekm = s.extraKnownMarketplaces || {};
+        const cur = isObj(ekm.acp) ? ekm.acp : null;
+        // Settings wins over known_marketplaces.json when it has a value.
+        if (cur && isOff(cur.autoUpdate)) out('kept-off');
+        if (cur && cur.autoUpdate === true) on();
+        if (!cur && isOff(k.autoUpdate)) out('kept-off');
+        // Declare the source exactly as registered (keeps a pinned ref).
+        ekm.acp = { ...(cur || {}), source: (cur && cur.source) || k.source, autoUpdate: true };
+        s.extraKnownMarketplaces = ekm;
+        // Write through the path (like the cleanup above): a symlinked
+        // settings.json stays a symlink and keeps its mode.
+        try { fs.writeFileSync(p, JSON.stringify(s, null, 2) + (src.endsWith('\\n') ? '\\n' : '')); } catch { out('failed'); }
+        on();
+      " "$(_acp_np "$CLAUDE_SETTINGS")" "$(_acp_np "$HOME/.claude/plugins/known_marketplaces.json")" 2>/dev/null)" || CLAUDE_PLUGIN_AUTOUPDATE="failed"
+    fi
+    # <<< acp-plugin-autoupdate
+    # Say what happened, with the versions read back.
     if [ -n "$CLAUDE_PLUGIN_BEFORE" ] && [ -n "$CLAUDE_PLUGIN_AFTER" ] && [ "$CLAUDE_PLUGIN_BEFORE" != "$CLAUDE_PLUGIN_AFTER" ]; then
       echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin updated v$CLAUDE_PLUGIN_BEFORE → v$CLAUDE_PLUGIN_AFTER (hooks + skills + MCP) — restart Claude Code to run it"
     elif [ -n "$CLAUDE_PLUGIN_BEFORE" ]; then
@@ -3836,6 +3885,14 @@ if [ "$HAS_CLAUDE" = true ]; then
     else
       echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin installed v${CLAUDE_PLUGIN_AFTER:-?} (hooks + skills + MCP)"
     fi
+    # >>> acp-plugin-autoupdate-status
+    case "$CLAUDE_PLUGIN_AUTOUPDATE" in
+      on) echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin auto-update on — interactive Claude Code sessions fetch new versions; they load at the next start" ;;
+      on-blocked) echo "  ${C_DIM}[Claude Code] ACP plugin auto-update is on, but DISABLE_AUTOUPDATER (or a similar variable) is set, so Claude Code will not run it. Update with: claude plugin update agentic-control-plane@acp${C_RESET}" ;;
+      kept-off) echo "  ${C_DIM}[Claude Code] ACP plugin auto-update is off in your settings — kept. Update with: claude plugin update agentic-control-plane@acp${C_RESET}" ;;
+      unreadable|failed) echo "  ${C_DIM}[Claude Code] could not turn on ACP plugin auto-update (~/.claude/settings.json not writable as JSON). Update with: claude plugin update agentic-control-plane@acp${C_RESET}" ;;
+    esac
+    # <<< acp-plugin-autoupdate-status
     if [ -n "$CLAUDE_PLUGIN_MARKET_VER" ] && [ -n "$CLAUDE_PLUGIN_AFTER" ] && [ "$CLAUDE_PLUGIN_MARKET_VER" != "$CLAUDE_PLUGIN_AFTER" ]; then
       echo ""
       echo "  ${C_RED}! [Claude Code] the ACTIVE ACP plugin is v$CLAUDE_PLUGIN_AFTER but the marketplace has v$CLAUDE_PLUGIN_MARKET_VER.${C_RESET}"
