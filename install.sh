@@ -3826,9 +3826,35 @@ if [ "$HAS_CLAUDE" = true ]; then
         if (c.mcpServers && c.mcpServers.acp) { delete c.mcpServers.acp; fs.writeFileSync(p, JSON.stringify(c, null, 2)); }
       " "$(_acp_np "$CLAUDE_JSON")"
     fi
-    # Say what happened, with the versions read back — never "auto-updating":
-    # Claude Code does not auto-update a third-party marketplace plugin, and
-    # this installer only just learned to (acp-install#64).
+    # Keep the plugin current without anyone running a command. Claude Code
+    # leaves auto-update OFF for third-party marketplaces; the documented
+    # switch is `autoUpdate` on the marketplace's extraKnownMarketplaces
+    # entry in settings.json (code.claude.com/docs/en/plugins/loading.md,
+    # "When auto-update runs"). New versions load at the next Claude Code
+    # start (or /reload-plugins). A user who set autoUpdate:false keeps it;
+    # ACP_PLUGIN_AUTOUPDATE=0 opts out at install time.
+    CLAUDE_PLUGIN_AUTOUPDATE=""
+    if [ "${ACP_PLUGIN_AUTOUPDATE:-1}" != "0" ]; then
+      CLAUDE_PLUGIN_AUTOUPDATE="$(node -e "
+        const fs = require('fs');
+        const p = process.argv[1];
+        let s = {};
+        try { s = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { process.stdout.write('unreadable'); process.exit(0); }
+        const ekm = (s.extraKnownMarketplaces && typeof s.extraKnownMarketplaces === 'object') ? s.extraKnownMarketplaces : {};
+        const cur = ekm.acp && typeof ekm.acp === 'object' ? ekm.acp : null;
+        if (cur && cur.autoUpdate === false) { process.stdout.write('kept-off'); process.exit(0); }
+        if (cur && cur.autoUpdate === true) { process.stdout.write('on'); process.exit(0); }
+        ekm.acp = {
+          ...(cur || {}),
+          source: (cur && cur.source) || { source: 'github', repo: 'agentic-control-plane/claude-code-acp-plugin' },
+          autoUpdate: true,
+        };
+        s.extraKnownMarketplaces = ekm;
+        fs.writeFileSync(p, JSON.stringify(s, null, 2));
+        process.stdout.write('on');
+      " "$(_acp_np "$CLAUDE_SETTINGS")" 2>/dev/null || true)"
+    fi
+    # Say what happened, with the versions read back.
     if [ -n "$CLAUDE_PLUGIN_BEFORE" ] && [ -n "$CLAUDE_PLUGIN_AFTER" ] && [ "$CLAUDE_PLUGIN_BEFORE" != "$CLAUDE_PLUGIN_AFTER" ]; then
       echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin updated v$CLAUDE_PLUGIN_BEFORE → v$CLAUDE_PLUGIN_AFTER (hooks + skills + MCP) — restart Claude Code to run it"
     elif [ -n "$CLAUDE_PLUGIN_BEFORE" ]; then
@@ -3836,6 +3862,10 @@ if [ "$HAS_CLAUDE" = true ]; then
     else
       echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin installed v${CLAUDE_PLUGIN_AFTER:-?} (hooks + skills + MCP)"
     fi
+    case "$CLAUDE_PLUGIN_AUTOUPDATE" in
+      on)       echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ACP plugin updates itself — new versions load the next time Claude Code starts" ;;
+      kept-off) echo "  ${C_DIM}[Claude Code] ACP plugin auto-update is off in your settings — kept. Update with: claude plugin update agentic-control-plane@acp${C_RESET}" ;;
+    esac
     if [ -n "$CLAUDE_PLUGIN_MARKET_VER" ] && [ -n "$CLAUDE_PLUGIN_AFTER" ] && [ "$CLAUDE_PLUGIN_MARKET_VER" != "$CLAUDE_PLUGIN_AFTER" ]; then
       echo ""
       echo "  ${C_RED}! [Claude Code] the ACTIVE ACP plugin is v$CLAUDE_PLUGIN_AFTER but the marketplace has v$CLAUDE_PLUGIN_MARKET_VER.${C_RESET}"
