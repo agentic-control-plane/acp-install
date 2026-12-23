@@ -30,10 +30,11 @@ test("destructive SQL only counts when a database client is handed it", () => {
   assert.equal(d('psql -c "DELETE FROM t WHERE id = 1"'), null);
 });
 
-test("force push asks; --force-with-lease and plain push do not", () => {
+test("force push asks, lease forms included; plain push does not", () => {
   assert.match(d("git push --force origin feat"), /force-push/);
   assert.match(d("git push -f"), /force-push/);
-  assert.equal(d("git push --force-with-lease origin main"), null);
+  assert.match(d("git push --force-with-lease origin main"), /force-push/);
+  assert.match(d("git push --force-if-includes origin main"), /force-push/);
   assert.equal(d("git push origin main"), null);
 });
 

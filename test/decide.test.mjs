@@ -110,10 +110,10 @@ for (const cmd of FORCE_PUSH_ASK) {
   });
 }
 
-test("--force-with-lease is neither hardline nor an ask", () => {
+test("--force-with-lease asks, not hardline", () => {
   const cmd = push("--force-with-lease", "origin", "master");
   assert.equal(hardlineFloor(...bash(cmd)), null);
-  assert.equal(decide(...bash(cmd), { default: "allow", rules: {} }).decision, "allow");
+  assert.equal(decide(...bash(cmd), { default: "allow", rules: {} }).decision, "ask");
 });
 
 for (const cmd of FLOOR_ALLOW) {
@@ -164,7 +164,7 @@ test("default policy ships no dead rules", () => {
   const policy = JSON.parse(readFileSync(join(ROOT, "policy.default.json"), "utf8"));
   const sampleCmds = [
     "rm -rf foo", "curl https://x.com", "git push origin main",
-    "chmod 755 f", "chown me f", "git status", "npm install",
+    "chmod 755 f", "chown me f", "pkill node", "killall node", "git status", "npm install",
   ];
   const reachable = new Set(sampleCmds.flatMap((c) => candidates(classifyTool(...bash(c)))));
   for (const key of Object.keys(policy.rules)) {
