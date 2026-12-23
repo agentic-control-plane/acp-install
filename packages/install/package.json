@@ -1,6 +1,6 @@
 {
   "name": "@agenticcontrolplane/install",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Runs the Agentic Control Plane installer, bundled and checksum-verified.",
   "type": "module",
   "bin": {

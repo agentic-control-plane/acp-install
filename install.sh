@@ -20,15 +20,25 @@ set -e
 #
 #   1c. Safety floor: force-push, destructive SQL handed to a database
 #       client, curl|sh and recursive deletes outside your project wait
-#       for a person, in every harness above. ON for everyone. With a
+#       for a person, in every harness above. New workspaces start with it
+#       on; an existing workspace keeps the setting it has. With a
 #       terminal you are asked "Keep the safety floor on? (Y/n)"; `n`
 #       turns it off (back on any time from the console's Policies page).
 #       Turning the floor off always needs a typed answer: with no
-#       terminal (curl|bash in CI, an agent re-running this) it stays on,
-#       and ACP_FLOOR=off only changes the question to "Turn the safety
+#       terminal (curl|bash in CI, an agent re-running this) this install
+#       does not change it, and ACP_FLOOR=off only changes the question to "Turn the safety
 #       floor off for this workspace? (y/N)", read from the terminal.
 #       --all/--only skip the Y/n question. --local prints the floor line
 #       and asks nothing. Only a typed answer is reported (step 7).
+#
+#   1d. Enforcement: with a terminal you are asked "Enforce the starter
+#       rules, or only record them? (enforce/audit) [enforce]". The gateway
+#       sets the starting mode; the answer can only move a brand-new
+#       workspace to audit, and never changes any other. No terminal, an
+#       agent run, --all/--only and --local ask nothing.
+#       ACP_ENFORCEMENT=audit only changes the question to "Ask for audit
+#       (record only) on this workspace? (y/N)" and needs a terminal.
+#       Only a typed answer is reported, as `enforcement` (step 7).
 #
 #   2. Write ~/.acp/govern.mjs (the hook dispatcher script — shared across clients)
 #
@@ -98,7 +108,8 @@ set -e
 #   ACP_STATUS=connected, waiting_for_approval or error.
 #   Exit codes of a run that waits:
 #     0  key saved and checked
-#     1  the install stopped before it finished
+#     1  the install stopped before it finished, or ACP rejected
+#        ACP_INSTALL_KEY (at the start or at the last check)
 #     2  finished, but no key was saved
 #     3  key saved, but Node.js on this machine cannot reach ACP — not protected yet
 #
@@ -175,6 +186,9 @@ elif (: </dev/tty) 2>/dev/null; then ACP_RAN_BY="person"; ACP_AGENT_SLUG="none"
 else ACP_RAN_BY="script"; ACP_AGENT_SLUG="none"
 fi
 if [ "${ACP_INSTALL_VIA:-}" = "npx" ]; then ACP_VIA="npx"; else ACP_VIA="direct"; fi
+# Where it runs, for the install report: Claude Code on the web sets
+# CLAUDE_CODE_REMOTE=true; CI systems set CI.
+if [ "${CLAUDE_CODE_REMOTE:-}" = "true" ]; then ACP_ENV_KIND="cloud"; elif [ -n "${CI:-}" ]; then ACP_ENV_KIND="ci"; else ACP_ENV_KIND=""; fi
 
 # ── Wait for the approval, or hand it over and stop ───────────────────
 # A person at a terminal gets the interactive flow: the questions, then a
@@ -213,7 +227,8 @@ _acp_base_accepted() {
   esac
   return 1
 }
-if [ "$ACP_NONBLOCK" = true ] && [ "$LOCAL_MODE" = false ] && [ "$UPDATE_MODE" = false ]; then
+# Not with ACP_INSTALL_KEY: that run never waits for an approval (see below).
+if [ "$ACP_NONBLOCK" = true ] && [ "$LOCAL_MODE" = false ] && [ "$UPDATE_MODE" = false ] && [ -z "${ACP_INSTALL_KEY:-}" ]; then
   if ! _acp_base_accepted "$API_BASE"; then
     ACP_NONBLOCK=false
     echo "  This ACP address is not one the connect command accepts, so the installer waits for the approval here."
@@ -242,6 +257,12 @@ _ACP_REPORTED=false
 # digits and _ . + - and to 40 characters, so a note can never hold an
 # address, a path or a key. Setting a key again replaces its value.
 _ACP_NOTES=""
+# A curl config line carrying the key, for `curl -K -` on stdin, so the key
+# never appears in a process argument list. Anything outside the characters
+# a key has is dropped, so a odd credentials file cannot add config lines.
+_acp_auth_cfg() {  # $1 = key
+  printf 'header = "Authorization: Bearer %s"\n' "$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9_-')"
+}
 _acp_note() {  # $1 = key, $2 = value
   local k v kv out="" IFS=';'
   k="$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9_')"
@@ -259,6 +280,22 @@ _acp_note() {  # $1 = key, $2 = value
 # as "no change" and keeps the first answer it recorded.
 _ACP_FLOOR_ENV="${ACP_FLOOR:-}"
 ACP_FLOOR=""
+# Enforcement answer (step 1d): same shape as the floor. Wire field
+# `enforcement`: "enforce" | "audit", sent only when a person typed an answer.
+_ACP_ENFORCEMENT_ENV="${ACP_ENFORCEMENT:-}"
+ACP_ENFORCEMENT=""
+# Tools whose config was left alone and that ACP does not cover yet.
+NOT_COVERED=""
+_acp_is_left() { case ", $NOT_COVERED, " in *", $1, "*) return 0 ;; esac; return 1; }
+# The tools this run set up, as sent to ACP: "claude-code,qwen-code".
+_acp_harness_names() {
+  local rest="${TARGETS:-} + " name out=""
+  while [ -n "$rest" ]; do
+    name="${rest%% + *}"; rest="${rest#* + }"
+    if [ -n "$name" ] && ! _acp_is_left "$name"; then out="${out:+$out,}$name"; fi
+  done
+  printf '%s' "$out" | tr 'A-Z ' 'a-z-'
+}
 _acp_report() {  # $1 = failed|completed, $2 = exit code; echoes "sent" on success
   [ "$LOCAL_MODE" = true ] && return 0
   [ "${ACP_NO_REPORT:-}" = "1" ] && return 0
@@ -267,13 +304,14 @@ _acp_report() {  # $1 = failed|completed, $2 = exit code; echoes "sent" on succe
   local harnesses key auth="" floor_field="" detail="$_ACP_FAIL_AT"
   if [ -n "$_ACP_NOTES" ]; then detail="$(printf '%s' "${detail:+$detail;}$_ACP_NOTES" | cut -c1-200)"; fi
   case "$ACP_FLOOR" in on|off) floor_field=",\"floor\":\"$ACP_FLOOR\"" ;; esac
-  harnesses="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/g; s/ /-/g')"
+  case "$ACP_ENFORCEMENT" in enforce|audit) floor_field="$floor_field,\"enforcement\":\"$ACP_ENFORCEMENT\"" ;; esac
+  harnesses="$(_acp_harness_names)"
   key="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
-  case "$key" in gsk_*) auth="Authorization: Bearer $key" ;; esac
-  if curl -s -m 5 -o /dev/null -X POST "$API_BASE/install/report" \
-      -H "Content-Type: application/json" ${auth:+-H "$auth"} \
-      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"${CI:+ci}\",\"detail\":\"$detail\",\"ran_by\":\"$ACP_RAN_BY\",\"agent\":\"$ACP_AGENT_SLUG\",\"via\":\"$ACP_VIA\"$floor_field}" \
-      </dev/null >/dev/null 2>&1; then
+  case "$key" in gsk_*) auth="$key" ;; esac
+  if { [ -z "$auth" ] || _acp_auth_cfg "$auth"; } | curl -s -m 5 -o /dev/null -X POST "$API_BASE/install/report" \
+      -H "Content-Type: application/json" -K - \
+      -d "{\"outcome\":\"$1\",\"exit_code\":$2,\"step\":\"$ACP_STEP\",\"installer\":\"sh\",\"version\":\"$ACP_INSTALLER_REV\",\"os\":\"$(uname -s | tr 'A-Z' 'a-z')\",\"arch\":\"$(uname -m)\",\"harnesses\":\"$harnesses\",\"env\":\"$ACP_ENV_KIND\",\"detail\":\"$detail\",\"ran_by\":\"$ACP_RAN_BY\",\"agent\":\"$ACP_AGENT_SLUG\",\"via\":\"$ACP_VIA\"$floor_field}" \
+      >/dev/null 2>&1; then
     echo sent
   fi
 }
@@ -328,14 +366,21 @@ fi
 # then   curl -fsSL https://raw.githubusercontent.com/agentic-control-plane/<repo>/<ref>/<path> | shasum -a 256
 # and paste the digest. Hook fixes now reach machines with the installer
 # release (or `acp-update`, which re-runs this installer), not on every push.
+ACP_PIN_OPENCLAW="0.3.1"
 ACP_PIN_GOVERN_REPO="claude-code-acp-plugin"
-# Plugin 0.36.4 (main 61a075d): Claude Code cloud routines run as unattended; offline floors deny in unattended runs.
-ACP_PIN_GOVERN_REF="61a075d5481c3de65ae0580965d9dfed9c5542a1"
-ACP_PIN_GOVERN_SHA="794c173729c6c0afcb7ae6ab167619449111b74eb9b50e3b9980b56a9c9dcf47"
-ACP_PIN_PI_REF="e27c427621c6a6c4948e95ca87cfd2c97c27c20d"
-ACP_PIN_PI_INDEX_SHA="cf8c50c0ed57c596f965be1a3f8a958d9a8b9b0dc9f8e1377e4286ca39e127c1"
-ACP_PIN_PRIME_REF="4043829b9acdaa2d258ca5237166fcc7910bfd14"
-ACP_PIN_PRIME_INDEX_SHA="d5090db76007e8ebb6f689ed2c7ee55a272fcdb0081617f0deb9c75d8957660d"
+# Plugin 0.36.7: the offline floor holds every force push and commands split over lines.
+ACP_PIN_GOVERN_REF="507662b6638ce60694aacaa28566012d7757a12d"
+ACP_PIN_GOVERN_SHA="bd2d651f8a52323ed7a859ce804ba04564fe3068595806ef10d28b9594ca09d0"
+# pi plugin 0.1.5 (main c789170): a rejected key is named, approval prompts time out, output redaction applies.
+ACP_PIN_PI_REF="c78917001565ec4b4810249e1c75342be6093545"
+ACP_PIN_PI_INDEX_SHA="fc38345fd053eb0d96d39df396dd18711ae1b48e5d7c958e6d690557b9cdc291"
+# Prime Agent plugin 0.1.3 (main 7342d89): a rejected key is named, output redaction applies.
+ACP_PIN_PRIME_REF="7342d89b9a313e647d3d95cce01db24ebcf7f94e"
+ACP_PIN_PRIME_INDEX_SHA="d3a0016acb4b1fbe11b2ce0f5d894a5820fc47b82bce8c5b85e8e89fc85f35ea"
+# Registry packages (acp-hermes on PyPI, @agenticcontrolplane/dsh on npm) are pinned by
+# exact version; a failed pinned install prints the manual step, it never falls back to "latest".
+ACP_PIN_HERMES_VERSION="0.5.1"
+ACP_PIN_DSH_VERSION="0.3.0"
 # Grok Build plugin 0.3.0 (main 00e271e): proxy + company CA, never-connected first run. hooks/acp.json unchanged.
 ACP_PIN_GROK_REF="00e271ee090ad84e8ca47932bc092b33c7c644de"
 ACP_PIN_GROK_HOOK_SHA="ab14569ee1d49615d2e6760a1030f316ae03ec6c4b8914a04a545c89248f094f"
@@ -360,6 +405,68 @@ _acp_np() {
   if [ "$_ACP_WINPATHS" = true ]; then cygpath -w "$1" 2>/dev/null || printf '%s' "$1"
   else printf '%s' "$1"
   fi
+}
+
+# _acp_json_ok <file>: 0 when the file is missing, empty or a JSON object, so
+# it can be merged into and written back. Anything else (a file with comments,
+# a typo, no read permission) is the person's to edit: writing it back would
+# lose their settings. Only ever called from an `if`.
+_acp_json_ok() {
+  node -e '
+    const fs = require("fs");
+    let src = "";
+    try { src = fs.readFileSync(process.argv[1], "utf8"); } catch (e) { process.exit(e.code === "ENOENT" ? 0 : 1); }
+    if (!src.trim()) process.exit(0);
+    let c; try { c = JSON.parse(src.replace(/^\uFEFF/, "")); } catch { process.exit(1); }
+    process.exit(c && typeof c === "object" && !Array.isArray(c) ? 0 : 1);
+  ' "$(_acp_np "$1")" 2>/dev/null
+}
+
+# _acp_names <file> <text>: 0 when the file has the text outside a comment.
+# Used on files the installer cannot parse, to see whether the person has
+# already added our entry. Strings are matched first, so a /* or // inside one
+# (a web address, say) is not taken for a comment. install.ps1 uses the same
+# pattern.
+_acp_names() {
+  node -e '
+    const code = /("(?:\\.|[^"\\\r\n])*"|\x27(?:\\.|[^\x27\\\r\n])*\x27)|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*/g;
+    let src = "";
+    try { src = require("fs").readFileSync(process.argv[1], "utf8"); } catch { process.exit(1); }
+    process.exit(src.replace(code, "$1").includes(process.argv[2]) ? 0 : 1);
+  ' "$(_acp_np "$1")" "$2" 2>/dev/null
+}
+
+_acp_left() {
+  if _acp_is_left "$1"; then return 0; fi
+  NOT_COVERED="${NOT_COVERED:+$NOT_COVERED, }$1"
+}
+_acp_left_line() {
+  if [ -n "$NOT_COVERED" ]; then echo "  ${C_RED}Not governed yet:${C_RESET} $NOT_COVERED (what to add is shown above)"; fi
+}
+
+# _acp_hooks_left <tool> <file> <before event> <after event> <entry>: the file
+# cannot be parsed, so it stays as it is. 0 when it already names our hook;
+# otherwise says what to add and returns 1. Only ever called from an `if`.
+_acp_hooks_left() {
+  if _acp_names "$2" "govern.mjs"; then
+    echo "  [$1] $2 is not plain JSON, and it already names the ACP hook. Left unchanged."
+    return 0
+  fi
+  _acp_left "$1"
+  echo "  ${C_RED}!${C_RESET} [$1] Not governed yet: $2 cannot be read as plain JSON (comments, a typo, or no permission)."
+  echo "     The installer left it unchanged so that no setting is lost. Add these to \"hooks\" in it yourself:"
+  printf '       "%s": [%s],\n       "%s": [%s]\n' "$3" "$5" "$4" "$5"
+  echo "     If it already has one of these lists, add the entry to that list. Then restart $1."
+  return 1
+}
+
+# _acp_mcp_left <tool> <file>: the same for the MCP server entry. The hooks do
+# not depend on it.
+_acp_mcp_left() {
+  if _acp_names "$2" "api.agenticcontrolplane.com/mcp"; then return 0; fi
+  echo "  ${C_RED}!${C_RESET} [$1] ACP MCP server not added: $2 cannot be read as plain JSON. The installer left it unchanged."
+  echo "     Hooks do not need it. To add it yourself, put this in \"mcpServers\":"
+  printf '%s\n' '       "acp": { "command": "sh", "args": ["-c", "exec npx -y mcp-remote https://api.agenticcontrolplane.com/mcp --header \"Authorization: Bearer $(cat ~/.acp/credentials)\""] }'
 }
 
 # POST the JSON on stdin; prints the response body, a newline, then the HTTP
@@ -849,15 +956,25 @@ fi
 # gate reaches them by clearing HAS_* for anything the user didn't pick.
 
 # Hermes Agent — governed via its native pip plugin.
+# Not only `command -v`: Hermes's own installer and `pip install --user` put the
+# CLI in ~/.local/bin or a venv that a non-login shell (a container exec, sudo,
+# cron, an agent's tool shell) often has off PATH, and the old PATH-only probe
+# then reported "No supported AI clients detected" on a machine running Hermes.
 HAS_HERMES=false
-if command -v hermes > /dev/null 2>&1; then
-  HAS_HERMES=true
-fi
+HERMES_BIN=""
+HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
+for _hb in "$(command -v hermes 2>/dev/null)" "$HOME/.local/bin/hermes" "$HERMES_HOME_DIR/hermes-agent/venv/bin/hermes" "$HERMES_HOME_DIR/venv/bin/hermes"; do
+  if [ -n "$_hb" ] && [ -x "$_hb" ] && [ ! -d "$_hb" ]; then HERMES_BIN="$_hb"; HAS_HERMES=true; break; fi
+done
 
 # DeepSeek Harness — native plugin, per profile.
 HAS_DSH=false
 DSH_HOME_DIR="${DSH_HOME:-$HOME/.dsh}"
-if command -v dsh > /dev/null 2>&1 || [ -d "$DSH_HOME_DIR/profiles" ]; then
+DSH_BIN=""
+for _db in "$(command -v dsh 2>/dev/null)" "$HOME/.local/bin/dsh"; do
+  if [ -n "$_db" ] && [ -x "$_db" ] && [ ! -d "$_db" ]; then DSH_BIN="$_db"; break; fi
+done
+if [ -n "$DSH_BIN" ] || [ -d "$DSH_HOME_DIR/profiles" ]; then
   HAS_DSH=true
 fi
 
@@ -1062,6 +1179,123 @@ for _a in "$@"; do
   esac
 done
 
+# ── Key from the environment: unattended install (CI, Docker, cloud) ───
+# ACP_INSTALL_KEY=gsk_... in the environment skips the browser approval. Env only,
+# never an argument, so it is not in shell history. Every curl that carries
+# the key reads its header from stdin (-K -), so the key is not in a process
+# argument list. Do not run the installer under `bash -x`: that traces the
+# variable. The key is checked against the API now, before anything is
+# written; a key that fails writes nothing. It is never printed or reported.
+_acp_key_fail() {  # $1 = message (stderr); agent and script runs also get the status line
+  echo "  $1 Nothing was written." >&2
+  if [ "$ACP_NONBLOCK" = true ]; then echo "ACP_STATUS=error"; fi
+  exit 1
+}
+# Where the key may be sent: any https address (self-hosting included), or
+# plain http only to this machine (localhost, 127.0.0.0/8, [::1]) for tests.
+# Only ever called from an `if` or `||`.
+_acp_key_base_ok() {
+  local _h
+  case "$1" in
+    https://?*) return 0 ;;
+    http://*) _h="${1#http://}" ;;
+    *) return 1 ;;
+  esac
+  _h="${_h%%[/?#]*}"
+  # No user part (http://localhost@example.com goes to example.com), and a
+  # port is digits only.
+  case "$_h" in *@*|*\\*) return 1 ;; esac
+  case "$_h" in
+    "[::1]") ;;
+    "[::1]:"*) case "${_h#\[::1\]:}" in ''|*[!0-9]*) return 1 ;; esac; _h="[::1]" ;;
+    *:*) case "${_h##*:}" in ''|*[!0-9]*) return 1 ;; esac; _h="${_h%:*}" ;;
+  esac
+  case "$_h" in
+    localhost|"[::1]") return 0 ;;
+    127.*) case "$_h" in *[!0-9.]*) return 1 ;; esac; return 0 ;;
+  esac
+  return 1
+}
+_ACP_UNATTENDED=false
+_ACP_KEY_OLD_WS=""
+_ACP_KEY_REPLACE_OTHER=false
+_ACP_KEY_LATE_REJECT=false
+_ACP_KEY_ENV=""
+if [ -n "${ACP_INSTALL_KEY:-}" ]; then
+  _ACP_KEY_ENV="$(printf '%s' "$ACP_INSTALL_KEY" | tr -d '[:space:]')"
+  unset ACP_INSTALL_KEY
+  if [ "$LOCAL_MODE" = true ] || [ "$UPDATE_MODE" = true ]; then
+    _ACP_KEY_ENV=""
+    echo "  ACP_INSTALL_KEY is ignored with --local and --update."
+  else
+    [ -n "$_ACP_KEY_ENV" ] || _acp_key_fail "ACP_INSTALL_KEY is set but empty."
+    case "$_ACP_KEY_ENV" in
+      gsk_*) ;;
+      *) _acp_key_fail "ACP_INSTALL_KEY is set but is not an ACP key (they start with gsk_)." ;;
+    esac
+    case "$_ACP_KEY_ENV" in
+      *[!A-Za-z0-9_-]*) _acp_key_fail "ACP_INSTALL_KEY contains characters an ACP key never has." ;;
+    esac
+    if [ "${#_ACP_KEY_ENV}" -lt 20 ] || [ "${#_ACP_KEY_ENV}" -gt 200 ]; then
+      _acp_key_fail "ACP_INSTALL_KEY is not the length of an ACP key."
+    fi
+    command -v curl >/dev/null 2>&1 || _acp_key_fail "curl is needed to check ACP_INSTALL_KEY."
+    # The key goes only to an https address, or to this machine (for tests).
+    _acp_key_base_ok "$API_BASE" || _acp_key_fail "ACP_API_BASE must be an https address (or localhost) to send ACP_INSTALL_KEY to. It is $API_BASE."
+    # A saved key for a different workspace is not replaced unless asked.
+    _acp_old_key="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
+    _ACP_KEY_REPLACE_OTHER=false
+    case "$_acp_old_key" in
+      gsk_*)
+        _acp_old_ws="$(printf '%s' "$_acp_old_key" | cut -d_ -f2)"
+        _acp_new_ws="$(printf '%s' "$_ACP_KEY_ENV" | cut -d_ -f2)"
+        if [ "$_acp_old_ws" != "$_acp_new_ws" ]; then
+          if [ "${ACP_INSTALL_FORCE:-}" = "1" ]; then
+            _ACP_KEY_REPLACE_OTHER=true
+            _ACP_KEY_OLD_WS="$_acp_old_ws"
+          else
+            _acp_key_fail "~/.acp/credentials holds a key for workspace $_acp_old_ws, and ACP_INSTALL_KEY is for workspace $_acp_new_ws. Set ACP_INSTALL_FORCE=1 to replace it."
+          fi
+        fi
+        ;;
+    esac
+    _acp_old_key=""
+    # Up to 3 tries for a timeout, a 5xx or a 429 (waiting as long as
+    # Retry-After asks, up to 5 seconds); 401, 403 and other 4xx stop at once.
+    _ACP_KEY_HTTP=""
+    for _try in 1 2 3; do
+      _acp_key_resp="$(_acp_auth_cfg "$_ACP_KEY_ENV" \
+        | curl -s -o /dev/null -D - -w '\n%{http_code}' --max-time 15 -K - "$API_BASE/api/v1/runs?window=6h" 2>/dev/null || true)"
+      _ACP_KEY_HTTP="$(printf '%s\n' "$_acp_key_resp" | tail -n 1 | tr -cd '0-9')"
+      _acp_wait="$(( _try * ${ACP_INSTALL_RETRY_SLEEP:-2} ))"
+      case "$_ACP_KEY_HTTP" in
+        200|401|403) break ;;
+        429)
+          _acp_ra="$(printf '%s\n' "$_acp_key_resp" | grep -i '^retry-after:' | head -n 1 | cut -d: -f2 | tr -cd '0-9' | cut -c1-4)"
+          if [ -n "$_acp_ra" ]; then
+            if [ "$_acp_ra" -gt 5 ]; then _acp_wait=5; else _acp_wait="$_acp_ra"; fi
+          fi
+          ;;
+        4*) break ;;
+      esac
+      [ "$_try" = 3 ] || sleep "$_acp_wait"
+    done
+    _acp_key_resp=""
+    case "$_ACP_KEY_HTTP" in
+      200) ;;
+      401|403) _acp_key_fail "ACP rejected ACP_INSTALL_KEY (HTTP $_ACP_KEY_HTTP). Check that it is a current key from $DASHBOARD_BASE/settings/api-keys; a key limited to certain tools may not be accepted here." ;;
+      429) _acp_key_fail "ACP is limiting requests and could not check ACP_INSTALL_KEY (HTTP 429) after 3 tries. Try again in a minute." ;;
+      *) _acp_key_fail "Could not check ACP_INSTALL_KEY against ACP (HTTP ${_ACP_KEY_HTTP:-000}) after 3 tries. Check network access to $API_BASE." ;;
+    esac
+    _acp_note auth key_env
+    # The key is good, so this run is unattended from here on: no question is
+    # asked, even with a terminal attached (docker run -t, ssh -t, a CI PTY).
+    # Every prompt below checks ACP_NONBLOCK; defaults are taken.
+    ACP_NONBLOCK=true
+    _ACP_UNATTENDED=true
+  fi
+fi
+
 _parse_pick() {
   local _raw _tok _idx _s _found
   _raw="$(printf '%s' "$1" | tr ',' ' ')"
@@ -1141,7 +1375,7 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
   echo "  call: rm -rf on your home or system folders and disk wipes are always"
   echo "  blocked; force-push, destructive SQL, piping a download into a shell,"
   echo "  and deleting outside your project are held for your approval. Your own rules apply"
-  echo "  once you run /acp-enforce in your agent (with --local they apply from"
+  echo "  while your workspace is in enforce mode (with --local they apply from"
   echo "  the first call). Interactive sessions keep working if ACP is unreachable;"
   echo "  unattended runs wait for it."
   echo ""
@@ -1185,6 +1419,9 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
     _select_all
     if [ "$ACP_NONBLOCK" = true ] && [ "$ACP_RAN_BY" = agent ] && [ "$ACP_AGENT_SLUG" != other ] && [ "$ACP_AGENT_SCOPE" = caller ]; then
     echo "  Could not match $ACP_AGENT_SLUG to a tool found here, so every tool found is set up. To narrow it: $(_acp_install_cmd) --only=$(printf '%s' "${SELECTED# }" | tr ' ' ',')"
+    elif [ "$_ACP_UNATTENDED" = true ]; then
+    echo "  ${C_DIM}ACP_INSTALL_KEY is set, so nothing is asked: governing all of the above."
+    echo "  Narrow it with --only=<names>, or remove everything later with acp-uninstall.${C_RESET}"
     else
     echo "  ${C_DIM}No terminal to ask on — governing all of the above. Narrow it with"
     echo "  --only=<names>, or remove everything later with acp-uninstall.${C_RESET}"
@@ -1205,10 +1442,12 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
   fi
 
   # ── Step 1c: safety floor ──────────────────────────────────────────
-  # On for everyone. Turning it off takes a person at a real terminal, the
-  # same way "Reconfigure?" below does: no /dev/tty (curl|bash in CI, an
-  # agent re-running this) means on, and ACP_FLOOR=off is honoured only when
-  # a terminal is present too. --all/--only skip the question; floor on.
+  # New workspaces start with it on. The installer cannot see what an existing
+  # workspace has, so it never states that the floor is on. Turning it off
+  # takes a person at a real terminal, the same way "Reconfigure?" below
+  # does: no /dev/tty (curl|bash in CI, an agent re-running this) means no
+  # change, and ACP_FLOOR=off is honoured only when a terminal is present
+  # too. --all/--only skip the question; no change.
   # Opening /dev/tty (not just -r) is the real test: the node is readable
   # even when there is no controlling terminal to open.
   # ACP_FLOOR is set ONLY when a person typed an answer (Enter on the Y/n
@@ -1221,7 +1460,8 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
   if [ "$LOCAL_MODE" = true ]; then
     echo "  Safety floor: rm -rf /, mkfs and fork bombs are always refused; force-push, destructive SQL, curl|sh and deletes outside the working directory ask first, in every harness above. (on)"
   else
-    echo "  Safety floor: on. Force-push, destructive SQL and curl|sh wait for a person in every harness above."
+    echo "  Safety floor: while it is on, force-push, destructive SQL and curl|sh wait for a person in every harness above."
+    echo "  New workspaces start with it on. This install does not change the setting of an existing workspace."
     if [ "$ACP_NONBLOCK" != true ] && ( : </dev/tty ) 2>/dev/null; then
       _floor_reply=""
       if [ "$_ACP_FLOOR_ENV" = off ]; then
@@ -1237,11 +1477,59 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
           case "$_floor_reply" in n|no) ACP_FLOOR=off ;; *) ACP_FLOOR=on ;; esac
         fi
       fi
+    elif [ "$_ACP_FLOOR_ENV" = off ] && [ "$_ACP_UNATTENDED" = true ]; then
+      echo "  ${C_DIM}ACP_FLOOR=off ignored: turning the floor off needs a person to answer, and this run asks nothing. This install does not change the safety floor of your workspace.${C_RESET}"
     elif [ "$_ACP_FLOOR_ENV" = off ]; then
-      echo "  ${C_DIM}ACP_FLOOR=off ignored: turning the floor off needs a terminal. It stays on.${C_RESET}"
+      echo "  ${C_DIM}ACP_FLOOR=off ignored: turning the floor off needs a terminal. This install does not change the safety floor of your workspace.${C_RESET}"
     fi
     if [ "$ACP_FLOOR" = off ]; then
-      echo "  Safety floor off for this workspace. Turn it back on any time from the console's Policies page."
+      echo "  You asked for the safety floor off. ACP applies that only to a brand-new workspace; any other keeps its current setting. The console's Policies page shows it and can change it."
+    fi
+  fi
+
+  # ── Step 1d: enforcement ───────────────────────────────────────────
+  # "Ask at install, default enforce" (2026-12-19). The gateway sets the
+  # starting mode; the answer can only move a brand-new workspace to audit.
+  # Every path that asks nothing (no terminal, an agent, --all/--only,
+  # --local, --update) sends no field.
+  # Audit (record only) takes a person at a real terminal and a typed
+  # answer, the same fence as the floor: ACP_ENFORCEMENT=audit only turns
+  # the question into "Switch to audit?" (y/N) and is ignored without a
+  # terminal. ACP_ENFORCEMENT is set ONLY when a person typed an answer
+  # (Enter counts as enforce); the beacon then carries `enforcement`.
+  ACP_ENFORCEMENT=""
+  if [ "$LOCAL_MODE" != true ]; then
+    echo "  Rules: enforce makes the starter rules ask before risky calls, such as deleting files or reading saved passwords. Audit only records them. The safety floor is separate."
+    if [ "$ACP_NONBLOCK" != true ] && ( : </dev/tty ) 2>/dev/null; then
+      _enf_reply=""
+      if [ "$_ACP_ENFORCEMENT_ENV" = audit ]; then
+        printf "  Ask for audit (record only) on this workspace? (y/N) "
+        # Same 60 s limit as the question below: no answer sends no field.
+        if read -r -t 60 _enf_reply </dev/tty 2>/dev/null; then
+          _enf_reply="$(printf '%s' "$_enf_reply" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          case "$_enf_reply" in y|yes) ACP_ENFORCEMENT=audit ;; *) ACP_ENFORCEMENT=enforce ;; esac
+        fi
+      elif [ -z "$ACP_ONLY" ]; then
+        printf "  Enforce the starter rules, or only record them? (enforce/audit) [enforce] "
+        # No answer in 60 s (an unattended pty) or end of input (Ctrl-D)
+        # = no answer: the workspace keeps the mode it has and the
+        # beacon carries no field. Never read again after EOF: on a
+        # terminal EOF is not sticky, so a second read would wait forever.
+        if read -r -t 60 _enf_reply </dev/tty 2>/dev/null; then
+          _enf_reply="$(printf '%s' "$_enf_reply" | tr 'A-Z' 'a-z' | tr -d '[:space:]')"
+          case "$_enf_reply" in a|audit) ACP_ENFORCEMENT=audit ;; *) ACP_ENFORCEMENT=enforce ;; esac
+        fi
+      fi
+    elif [ "$_ACP_ENFORCEMENT_ENV" = audit ] && [ "$_ACP_UNATTENDED" = true ]; then
+      echo "  ${C_DIM}ACP_ENFORCEMENT=audit ignored: choosing audit needs a person to answer, and this run asks nothing. This install does not change the mode of your workspace.${C_RESET}"
+    elif [ "$_ACP_ENFORCEMENT_ENV" = audit ]; then
+      echo "  ${C_DIM}ACP_ENFORCEMENT=audit ignored: choosing audit needs a terminal. This install does not change the mode of your workspace.${C_RESET}"
+    fi
+    # The gateway answers the report the same way whether or not it applied
+    # the choice, so never state the resulting mode here.
+    if [ -n "$ACP_ENFORCEMENT" ]; then
+      echo "  You asked for $ACP_ENFORCEMENT. ACP applies audit only to a brand-new workspace; any other keeps its current mode."
+      echo "  The console's Policies page shows the mode and can change it."
     fi
   fi
 
@@ -1311,8 +1599,8 @@ elif [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = true ]; then
 fi
 
 # Hermes Agent — governed via its native pip plugin. One front door: this
-# installer performs the plugin install itself (David 2026-07-21: fold every
-# harness into the one-liner). Fail-open: any step failing degrades to
+# installer performs the plugin install itself (every harness goes through
+# the one-liner). Fail-open: any step failing degrades to
 # printing the manual commands, never a broken half-install.
 # Cloud-only: acp-hermes governs via a workspace token (without one it passes
 # through), so --local skips the plugin install rather than wiring a no-op.
@@ -1323,6 +1611,7 @@ fi
 if [ "$HAS_HERMES" = true ] && [ "$LOCAL_MODE" = false ]; then
   echo "  Detected Hermes Agent — installing the ACP plugin…"
   HERMES_PLUGIN_OK=false
+  HERMES_SPEC="acp-hermes==$ACP_PIN_HERMES_VERSION"
   # If hermes lives in a pipx venv, the plugin must be injected there —
   # a bare pip install lands in the wrong environment, and pipx venvs ship
   # without pip, so the shebang fallback below can't reach them either.
@@ -1332,37 +1621,48 @@ if [ "$HAS_HERMES" = true ] && [ "$LOCAL_MODE" = false ]; then
   if command -v pipx > /dev/null 2>&1; then
     HERMES_PIPX_VENV="$(pipx list 2>/dev/null | sed -n 's/^[[:space:]]*package[[:space:]]\{1,\}\(hermes[^[:space:],]*\).*/\1/p' | head -1)"
     if [ -n "$HERMES_PIPX_VENV" ]; then
-      pipx inject "$HERMES_PIPX_VENV" acp-hermes --force >/dev/null 2>&1 && HERMES_PLUGIN_OK=true
+      pipx inject "$HERMES_PIPX_VENV" "$HERMES_SPEC" --force >/dev/null 2>&1 && HERMES_PLUGIN_OK=true
     fi
   fi
-  # Otherwise install with the same interpreter that runs hermes (shebang),
-  # falling back to plain pip. PEP 668 boxes will refuse — that's the
-  # fail-open path below, not something to --break-system-packages through.
+  # Otherwise install with the same interpreter that runs hermes (shebang).
+  # Hermes's own installer builds a uv venv with no pip in it, so try
+  # `uv pip` against that interpreter when `-m pip` is unavailable. PEP 668
+  # boxes will refuse the plain-pip fallback — that's the fail-open path
+  # below, not something to --break-system-packages through.
   if [ "$HERMES_PLUGIN_OK" = false ]; then
-    HERMES_BIN="$(command -v hermes)"
     HERMES_PY="$(head -1 "$HERMES_BIN" 2>/dev/null | sed -n 's/^#!//p')"
     if [ -n "$HERMES_PY" ] && [ -x "$HERMES_PY" ]; then
-      "$HERMES_PY" -m pip install --upgrade acp-hermes >/dev/null 2>&1 && HERMES_PLUGIN_OK=true
+      if "$HERMES_PY" -m pip install --upgrade "$HERMES_SPEC" >/dev/null 2>&1; then
+        HERMES_PLUGIN_OK=true
+      elif command -v uv > /dev/null 2>&1 && uv pip install --python "$HERMES_PY" "$HERMES_SPEC" >/dev/null 2>&1; then
+        HERMES_PLUGIN_OK=true
+      fi
     fi
   fi
   if [ "$HERMES_PLUGIN_OK" = false ]; then
-    pip install --upgrade acp-hermes >/dev/null 2>&1 && HERMES_PLUGIN_OK=true
+    pip install --upgrade "$HERMES_SPEC" >/dev/null 2>&1 && HERMES_PLUGIN_OK=true
   fi
-  if [ "$HERMES_PLUGIN_OK" = true ] && hermes plugins enable acp >/dev/null 2>&1; then
-    echo "  ${C_GREEN}✓ Hermes governed${C_RESET} — next: acp-hermes login   (headless box: set ACP_BEARER_TOKEN instead)"
+  # Hermes treats external plugins as opt-in: without `plugins enable acp` the
+  # package is installed but registers no hooks. `enable` is idempotent.
+  if [ "$HERMES_PLUGIN_OK" = true ] && "$HERMES_BIN" plugins enable acp >/dev/null 2>&1; then
+    echo "  ${C_GREEN}✓ Hermes governed${C_RESET} — acp-hermes $ACP_PIN_HERMES_VERSION installed and enabled; it reads the workspace key from ~/.acp/credentials (or ACP_BEARER_TOKEN)."
+    echo "    Not signed in yet? acp-hermes login --device"
     INSTALLED="${INSTALLED:+$INSTALLED, }Hermes"
+  elif [ "$HERMES_PLUGIN_OK" = true ]; then
+    echo "  acp-hermes $ACP_PIN_HERMES_VERSION is installed, but Hermes refused to enable it. Finish with:"
+    echo "    $HERMES_BIN plugins enable acp"
+    echo "  Guide: https://agenticcontrolplane.com/integrations/hermes"
   else
     echo "  Couldn't install automatically (often a PEP 668 managed environment)."
-    echo "  Run it in your Python env of choice:"
-    echo "    pip install acp-hermes && hermes plugins enable acp && acp-hermes login"
+    echo "  Run it in the Python env that runs hermes:"
+    echo "    pip install $HERMES_SPEC && hermes plugins enable acp"
     echo "  Guide: https://agenticcontrolplane.com/integrations/hermes"
   fi
   echo ""
 fi
 
 # DeepSeek Harness (dsh) — governed via its native plugin system, same
-# one-front-door rule as Hermes (David 2026-07-21: fold every harness into
-# the one-liner). Plugins are profile-scoped, so install into every existing
+# one-front-door rule as Hermes (every harness goes through the one-liner). Plugins are profile-scoped, so install into every existing
 # profile; `dsh plugin add` is idempotent (pnpm re-links the same package).
 # Fail-open: any refusal degrades to printing the manual command.
 # Cloud-only like Hermes: @agenticcontrolplane/dsh needs a workspace credential; local
@@ -1375,28 +1675,43 @@ if [ "$HAS_DSH" = true ] && [ "$LOCAL_MODE" = false ]; then
   echo "  Detected DeepSeek Harness — installing the ACP plugin…"
   DSH_PROFILES_INSTALLED=0
   DSH_PROFILES_FAILED=0
-  if command -v dsh > /dev/null 2>&1 && [ -d "$DSH_HOME_DIR/profiles" ]; then
+  DSH_FAILED_NAMES=""
+  DSH_SPEC="@agenticcontrolplane/dsh@$ACP_PIN_DSH_VERSION"
+  if [ -n "$DSH_BIN" ] && [ -d "$DSH_HOME_DIR/profiles" ]; then
     for _dsh_prof in "$DSH_HOME_DIR"/profiles/*/; do
       [ -d "$_dsh_prof" ] || continue
       _dsh_prof_name="$(basename "$_dsh_prof")"
       # The installation's shared node_modules dir is not a profile.
       [ "$_dsh_prof_name" = "node_modules" ] && continue
-      if dsh plugin --profile "$_dsh_prof_name" add @agenticcontrolplane/dsh >/dev/null 2>&1; then
+      # The credential is not passed here: the plugin reads ~/.acp/credentials
+      # (or ACP_BEARER_TOKEN) itself when dsh boots.
+      if "$DSH_BIN" plugin --profile "$_dsh_prof_name" add "$DSH_SPEC" >/dev/null 2>&1; then
         DSH_PROFILES_INSTALLED=$((DSH_PROFILES_INSTALLED + 1))
       else
         DSH_PROFILES_FAILED=$((DSH_PROFILES_FAILED + 1))
+        DSH_FAILED_NAMES="${DSH_FAILED_NAMES:+$DSH_FAILED_NAMES, }$_dsh_prof_name"
       fi
     done
   fi
   if [ "$DSH_PROFILES_INSTALLED" -gt 0 ] && [ "$DSH_PROFILES_FAILED" -eq 0 ]; then
-    echo "  ${C_GREEN}✓ DeepSeek Harness governed${C_RESET} — plugin added to $DSH_PROFILES_INSTALLED profile(s); active from the next dsh boot."
+    echo "  ${C_GREEN}✓ DeepSeek Harness governed${C_RESET} — plugin $ACP_PIN_DSH_VERSION added to $DSH_PROFILES_INSTALLED profile(s); active from the next dsh boot, and it reads the workspace key from ~/.acp/credentials."
     INSTALLED="${INSTALLED:+$INSTALLED, }DeepSeek Harness"
+  elif [ "$DSH_PROFILES_INSTALLED" -gt 0 ]; then
+    echo "  DeepSeek Harness: plugin added to $DSH_PROFILES_INSTALLED profile(s); it was refused for: $DSH_FAILED_NAMES (dsh needs Node 22 or newer — a Node 20 default breaks it). For each, run:"
+    echo "    dsh plugin --profile <that-profile> add $DSH_SPEC"
+    INSTALLED="${INSTALLED:+$INSTALLED, }DeepSeek Harness (partly)"
   else
-    # No profiles yet, dsh not on PATH, or an add refused (dsh needs Node 22 —
-    # a Node 20 default breaks it). Print the manual path instead of guessing.
-    echo "  Couldn't finish automatically (no profiles yet, or dsh isn't on PATH here — note dsh needs Node 22)."
-    echo "  Run it against the profile you use:"
-    echo "    dsh plugin --profile <your-profile> add @agenticcontrolplane/dsh"
+    # No profile yet, dsh not on PATH, or every add refused (dsh needs Node 22
+    # or newer). Plugins are per profile and the profile name is the user's,
+    # so print the one step instead of guessing a name.
+    if [ -z "$DSH_BIN" ]; then
+      echo "  dsh isn't on PATH here, so no profile could be wired. With dsh on PATH, run it against the profile you use:"
+    elif [ ! -d "$DSH_HOME_DIR/profiles" ] || [ -z "$(ls -A "$DSH_HOME_DIR/profiles" 2>/dev/null)" ]; then
+      echo "  dsh has no profile yet. Create one by starting dsh once, then run it against that profile:"
+    else
+      echo "  dsh refused the plugin (it needs Node 22 or newer). Run it against the profile you use:"
+    fi
+    echo "    dsh plugin --profile <your-profile> add $DSH_SPEC"
     echo "  Guide: https://github.com/agentic-control-plane/dsh-acp-plugin"
   fi
   echo ""
@@ -1425,6 +1740,7 @@ if [ "$HAS_PI" = true ] && [ "$LOCAL_MODE" = false ]; then
   fi
   if [ "$PI_EXT_OK" = true ]; then
     echo "  ${C_GREEN}✓ pi governed${C_RESET} — extension written to ~/.pi/agent/extensions/acp.ts; active from the next pi session (needs Node 22)."
+    echo "  pi shows approval prompts only in its terminal UI. In any other mode, a call that needs approval is blocked."
     INSTALLED="${INSTALLED:+$INSTALLED, }pi"
   else
     # Network refused or the extensions dir isn't writable — print the manual
@@ -1460,6 +1776,7 @@ if [ "$HAS_PRIME" = true ] && [ "$LOCAL_MODE" = false ]; then
   fi
   if [ "$PRIME_EXT_OK" = true ]; then
     echo "  ${C_GREEN}✓ Prime Agent governed${C_RESET} — extension written to ~/.prime/agent/extensions/acp.ts; active from the next session or /reload (needs Node 22.8+)."
+    INSTALLED="${INSTALLED:+$INSTALLED, }Prime Agent"
   else
     # Network refused or the extensions dir isn't writable — print the manual
     # path rather than guessing.
@@ -1560,7 +1877,8 @@ if [ "$HAS_AGY" = true ] && [ "$LOCAL_MODE" = false ]; then
     && mkdir -p "$HOME/.acp/hooks/antigravity" "$HOME/.gemini/config" 2>/dev/null \
     && _acp_fetch_pinned "$_agy_raw/hook.mjs" "$ACP_PIN_AGY_HOOK_SHA" "$HOME/.acp/hooks/antigravity/hook.mjs" \
     && _acp_fetch_pinned "$_agy_raw/hooks/acp.json" "$ACP_PIN_AGY_JSON_SHA" "$HOME/.acp/hooks/antigravity/acp.json" \
-    && HOME="$(_acp_np "$HOME")" node -e 'const fs=require("fs");const p=process.env.HOME+"/.gemini/config/hooks.json";let cur={};try{cur=JSON.parse(fs.readFileSync(p,"utf8"))}catch(e){};const add=JSON.parse(fs.readFileSync(process.env.HOME+"/.acp/hooks/antigravity/acp.json","utf8"));fs.writeFileSync(p,JSON.stringify(Object.assign(cur,add),null,2))' 2>/dev/null; then
+    && _acp_json_ok "$HOME/.gemini/config/hooks.json" \
+    && HOME="$(_acp_np "$HOME")" node -e 'const fs=require("fs");const p=process.env.HOME+"/.gemini/config/hooks.json";let cur={};try{cur=JSON.parse(fs.readFileSync(p,"utf8").replace(/^\uFEFF/,""))}catch(e){};const add=JSON.parse(fs.readFileSync(process.env.HOME+"/.acp/hooks/antigravity/acp.json","utf8"));fs.writeFileSync(p,JSON.stringify(Object.assign(cur,add),null,2))' 2>/dev/null; then
     AGY_HOOK_OK=true
   else
     _acp_pin_warn "an Antigravity hook file" "Hook not registered."
@@ -1568,6 +1886,15 @@ if [ "$HAS_AGY" = true ] && [ "$LOCAL_MODE" = false ]; then
   if [ "$AGY_HOOK_OK" = true ]; then
     echo "  ${C_GREEN}✓ Antigravity governed${C_RESET} — registration merged into the shared hooks.json (CLI, IDE, and app); held calls are approved from the console or email; active from the next session."
     INSTALLED="${INSTALLED:+$INSTALLED, }Antigravity"
+  elif ! _acp_json_ok "$HOME/.gemini/config/hooks.json" && _acp_names "$HOME/.gemini/config/hooks.json" "hooks/antigravity/hook.mjs"; then
+    echo "  Antigravity: ~/.gemini/config/hooks.json is not plain JSON, and it already names the ACP hook. Left unchanged."
+    INSTALLED="${INSTALLED:+$INSTALLED, }Antigravity"
+  elif [ -s "$HOME/.acp/hooks/antigravity/acp.json" ] && ! _acp_json_ok "$HOME/.gemini/config/hooks.json"; then
+    _acp_left "Antigravity"
+    echo "  ${C_RED}!${C_RESET} Antigravity is not governed yet: ~/.gemini/config/hooks.json is not plain JSON (comments, or a typo)."
+    echo "  The installer left it unchanged so that no setting is lost. Add the \"acp\" entry from"
+    echo "  ~/.acp/hooks/antigravity/acp.json to it yourself."
+    echo "  Guide: https://agenticcontrolplane.com/integrations/antigravity"
   else
     echo "  Couldn't finish automatically (node/curl refused or a directory wasn't writable). Run:"
     echo "    mkdir -p ~/.acp/hooks/antigravity ~/.gemini/config"
@@ -1591,6 +1918,9 @@ fi
 if [ "$HAS_CLAUDE" = false ] && [ "$HAS_CURSOR" = false ] && [ "$HAS_CODEX" = false ] && [ "$HAS_OPENCLAW" = false ] && [ "$HAS_OPENCODE" = false ] && [ "$HAS_QWEN" = false ] && [ "$HAS_COPILOT" = false ] \
   && [ "$HAS_HERMES" = false ] && [ "$HAS_DSH" = false ] && [ "$HAS_PI" = false ] && [ "$HAS_PRIME" = false ] && [ "$HAS_MUSE" = false ] && [ "$HAS_GROK" = false ] && [ "$HAS_AGY" = false ]; then
   echo "  ${C_RED}No supported AI clients detected.${C_RESET}"
+  if [ -n "$ACP_ONLY" ] && [ "$ACP_ONLY" != "all" ]; then
+    echo "  You asked for: $ACP_ONLY — none of those were found on this machine (checked as $(id -un 2>/dev/null || echo this user); a tool installed for another user, or outside PATH and ~/.local/bin, isn't seen)."
+  fi
   echo "  Supported: Claude Code, Cursor, OpenAI Codex CLI, GitHub Copilot, OpenClaw, opencode, Qwen Code, pi, Prime Agent, Muse Code, Grok Build, Antigravity, Hermes Agent, DeepSeek Harness"
   echo "  Hermes Agent? It has a native pip plugin instead:"
   echo "    pip install acp-hermes && hermes plugins enable acp && acp-hermes login"
@@ -1625,7 +1955,8 @@ fi
 if [ "$HAS_CODEX" = true ]; then
   if [ -n "$TARGETS" ]; then TARGETS="$TARGETS + Codex"; else TARGETS="Codex"; fi
 fi
-if [ "$HAS_OPENCLAW" = true ]; then
+# OpenClaw has no local mode yet (skipped at its setup step).
+if [ "$HAS_OPENCLAW" = true ] && [ "$LOCAL_MODE" != true ]; then
   if [ -n "$TARGETS" ]; then TARGETS="$TARGETS + OpenClaw"; else TARGETS="OpenClaw"; fi
 fi
 if [ "$HAS_OPENCODE" = true ]; then
@@ -1656,7 +1987,7 @@ _add_slug() { if [ -n "$CLIENT_SLUG" ]; then CLIENT_SLUG="$CLIENT_SLUG+$1"; else
 [ "$HAS_CLAUDE" = true ] && _add_slug "claude-code"
 [ "$HAS_CURSOR" = true ] && _add_slug "cursor"
 [ "$HAS_CODEX" = true ] && _add_slug "codex"
-[ "$HAS_OPENCLAW" = true ] && _add_slug "openclaw"
+[ "$HAS_OPENCLAW" = true ] && [ "$LOCAL_MODE" != true ] && _add_slug "openclaw"
 [ "$HAS_OPENCODE" = true ] && _add_slug "opencode"
 [ "$HAS_QWEN" = true ] && _add_slug "qwen-code"
 [ "$HAS_COPILOT" = true ] && _add_slug "copilot"
@@ -2551,7 +2882,7 @@ function rmForceFloor(bin, args) {
 }
 
 // Force-push is not on this floor (decided 2026-09-23): it is an ask
-// on every surface, via FORCE_PUSH_RE in the destructive floor, so the same
+// on every surface, via isForcePush in the destructive floor, so the same
 // push behaves the same locally and on the gateway.
 
 // Shells whose `-c <string>` argument is itself a command line: recurse the
@@ -2575,6 +2906,42 @@ function innerShellCommand(bin, args) {
   return undefined;
 }
 
+/** Join shell line continuations. The shell deletes a backslash and the
+ *  newline after it, so a word may run on across lines (`--for\⏎ce`); the
+ *  floors then read the command that will run and not its first line. Before
+ *  a CRLF the pair becomes a space. Left alone, as the shell leaves them: single
+ *  quotes, comments, and an escaped backslash before a newline. A single
+ *  quote that never closes is read as a plain character. Callers drop data
+ *  heredoc bodies first. One pass, linear. */
+function joinContinuations(text) {
+  const s = String(text);
+  if (!/\\\r?\n/.test(s)) return s;
+  let out = "";
+  let quote = null;
+  let last = "\n";   // last character kept: a `#` opens a comment only at a word start
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      if (s[i + 1] === "\n") i++;
+      else if (s[i + 1] === "\r" && s[i + 2] === "\n") { out += last = " "; i += 2; }
+      else { out += ch + (s[i + 1] ?? ""); last = ch; i++; }
+      continue;
+    }
+    let end = -1;   // last index of a span copied as it is
+    if (ch === '"') quote = quote ? null : '"';
+    else if (!quote && ch === "'") end = s.indexOf("'", i + 1);
+    else if (!quote && ch === "#" && /[\s;|&(]/.test(last)) {
+      const nl = s.indexOf("\n", i);
+      end = nl < 0 ? s.length - 1 : nl;
+    }
+    if (end < 0) { out += last = ch; continue; }
+    out += s.slice(i, end + 1);
+    last = s[end];
+    i = end;
+  }
+  return out;
+}
+
 /** Token floors, per segment, recursing one level into shell -c / eval. */
 function tokenFloorScan(cmd, depth = 0) {
   if (depth > 3) return null;
@@ -2584,7 +2951,9 @@ function tokenFloorScan(cmd, depth = 0) {
     if (hit) return hit;
     const inner = innerShellCommand(bin, args);
     if (inner) {
-      const h = tokenFloorScan(inner, depth + 1);
+      // Both readings, so the joined one can only add a deny.
+      const j = joinContinuations(inner);
+      const h = tokenFloorScan(inner, depth + 1) || (j !== inner ? tokenFloorScan(j, depth + 1) : null);
       if (h) return h;
     }
   }
@@ -2612,11 +2981,14 @@ export function hardlineFloor(toolName, toolInput) {
   // Token floors run per-segment so a catastrophe hidden after `&&`/`;`/`|`
   // (e.g. `echo ok && rm -rf ~`) is still caught, and recurse into
   // `bash -c "…"` / `eval …` so hand-off to another shell can't launder it.
-  const tokenFloor = tokenFloorScan(cmd);
-  if (tokenFloor) return tokenFloor;
-
-  const c = cmd.replace(/\s+/g, " ").trim();
-  for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  // The joined reading is added to the raw one, so it can only add a deny.
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  for (const text of joined === cmd ? [cmd] : [cmd, joined]) {
+    const tokenFloor = tokenFloorScan(text);
+    if (tokenFloor) return tokenFloor;
+    const c = text.replace(/\s+/g, " ").trim();
+    for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  }
   return null;
 }
 
@@ -2888,9 +3260,56 @@ export function sqlPayloads(cmd) {
   return out.map((x) => x.trim()).filter(Boolean);
 }
 
-// `+main` forces as surely as `+main:main`.
-const FORCE_PUSH_RE = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(?:\s--force(?!-with-lease|-if-includes)\b|\s-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\s\+[^\s:]+(?::|(?=\s|$)))/;
-const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+// Every force spelling is held. The lease forms replace what was on the
+// branch just as the plain flag does; a lease only refuses when the remote
+// moved since the last fetch. Git's negated forms start with `--no-` and
+// match no alternative. `+main` forces as surely as `+main:main`.
+const FORCE_FLAG = String.raw`(?:--force\b|-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\+[^\s:]+(?::|(?=\s|$)))`;
+const FORCE_FLAG_RE = new RegExp(String.raw`\s${FORCE_FLAG}`);
+const FORCE_FLAG_NEXT_LINE_RE = new RegExp(String.raw`\n${FORCE_FLAG}`, "y");
+
+/** `git … push … <force flag>` inside one run between `| ; &` and newlines.
+ *  The first `git` and the first `push` after it leave the most text for the
+ *  flag, so one probe per run decides it and the scan stays linear. A flag
+ *  that opens the next line counts too, as it always has. */
+function isForcePush(masked) {
+  let end = -1;
+  for (const run of masked.split(/[|;&\n]/)) {
+    end += run.length + 1;   // index of the separator that closed this run
+    const g = /\bgit\b/.exec(run);
+    if (!g) continue;
+    const push = /\bpush\b/g;
+    push.lastIndex = g.index + 3;
+    const p = push.exec(run);
+    if (!p) continue;
+    if (FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
+    FORCE_FLAG_NEXT_LINE_RE.lastIndex = end;
+    if (FORCE_FLAG_NEXT_LINE_RE.test(masked)) return true;
+  }
+  return false;
+}
+
+const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
+const SHELL_AFTER_PIPE_RE = /^(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+const SHELL_AFTER_PIPE_WINDOW = 512;
+
+/** `curl|wget …` in the run that ends at a `|`, and a shell right after it.
+ *  Each run is read once, then the text after its pipe: any whitespace, and
+ *  a bounded window from the first word, so the scan stays linear on a long
+ *  line. Accepted limit: a shell behind more than 512 characters of `sudo`
+ *  flags or path is not seen. */
+function pipesToShell(masked) {
+  let start = 0;
+  for (const m of masked.matchAll(/[|;&\n]/g)) {
+    if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index))) {
+      let word = m.index + 1;
+      while (word < masked.length && /\s/.test(masked[word])) word++;
+      if (SHELL_AFTER_PIPE_RE.test(masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW))) return true;
+    }
+    start = m.index + 1;
+  }
+  return false;
+}
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
 
@@ -2926,23 +3345,26 @@ export function destructiveFloor(toolName, toolInput, context) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  for (const p of sqlPayloads(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  for (const p of readings.flatMap(sqlPayloads)) {
     const k = sqlStatementKind(p);
     if (k) return `destructive SQL (${k}): ${p.replace(/\s+/g, " ").slice(0, 120)}`;
   }
   // The command, plus every string it hands to another shell (`bash -c …`,
-  // `eval …`), each scanned on its own.
+  // `eval …`), each scanned on its own, as written and with continued lines
+  // joined, so the join can only add an ask.
   const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner);
   }
-  for (const t of texts) {
+  for (const t of new Set(texts.flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);
     const masked = maskQuotedProse(stripped);
-    if (FORCE_PUSH_RE.test(masked)) return "force-pushes over shared git history";
-    if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
+    if (isForcePush(masked)) return "force-pushes over shared git history";
+    if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
   }
@@ -3002,7 +3424,19 @@ const UNINSTALL_SCRIPT_RE = new RegExp(
 );
 // … or executed directly (`~/.acp/uninstall.sh`).
 const UNINSTALL_SCRIPT_DIRECT_RE = /(?:^|[;&|]\s*|\$\(\s*)['"]?\S*[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b/im;
-const UNINSTALL_FETCH_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*?agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/i;
+const UNINSTALL_FETCHER_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/i;
+const UNINSTALL_URL_RE = /agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/gi;
+/** A download command, then the uninstaller's address, on one line. The first
+ *  command and the last address decide it, so a long line is read once. */
+function fetchesUninstaller(text) {
+  for (const line of text.split("\n")) {
+    let url = -1;
+    for (const m of line.matchAll(UNINSTALL_URL_RE)) url = m.index;
+    const cmd = url < 0 ? null : UNINSTALL_FETCHER_RE.exec(line);
+    if (cmd && cmd.index + cmd[0].length <= url) return true;
+  }
+  return false;
+}
 // `find ~/.acp -delete` / `find ~ -name .acp -exec rm -rf {} +`.
 const FIND_DELETE_RE = /\bfind\b[^\n;|&]*?[\s'"/\\]\.acp(?![\w.-])[^\n;|&]*?\s(?:-delete\b|-exec\s+(?:\S*[/\\])?(?:rm|rmdir|unlink)\b)/i;
 // Inline scripts are quoted spans with whitespace (blanked by the prose
@@ -3086,11 +3520,13 @@ export function uninstallFloor(toolName, toolInput) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  const texts = [...readings];
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
-    if (inner) texts.push(inner);
+    if (inner) texts.push(inner, joinContinuations(inner));
   }
   let m;
   PWSH_COMMAND_RE.lastIndex = 0;
@@ -3102,7 +3538,7 @@ export function uninstallFloor(toolName, toolInput) {
     if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
       return "runs the ACP uninstaller";
     }
-    if (UNINSTALL_FETCH_RE.test(masked)) return "fetches the ACP uninstaller";
+    if (fetchesUninstaller(masked)) return "fetches the ACP uninstaller";
     if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
     if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
       return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
@@ -3459,6 +3895,14 @@ function expiresIn(atMs) {
   return `${n} ${n === 1 ? "minute" : "minutes"}`;
 }
 const installerOf = (p) => clean(p && p.installer, 16) || (process.platform === "win32" ? "ps1" : "sh");
+// Answers typed in the installer, kept with the code until a key exists to
+// send them with. Any other value is dropped.
+function answersOf(p) {
+  const out = {};
+  if (p && (p.floor === "on" || p.floor === "off")) out.floor = p.floor;
+  if (p && (p.enforcement === "enforce" || p.enforcement === "audit")) out.enforcement = p.enforcement;
+  return out;
+}
 
 // Ask for a new code, keep it in the pending file, show it and stop.
 async function newCode(base, prev, firstLine) {
@@ -3489,6 +3933,7 @@ async function newCode(base, prev, firstLine) {
     ran_by: who.ran_by,
     agent: who.agent,
     via: "connect",
+    ...answersOf(prev),
   };
   try { writePrivate(PENDING, JSON.stringify(next) + "\n"); } catch { return failed(`Could not write ${PENDING}. Nothing was changed.`); }
   finish(4, "new_code", [
@@ -3528,6 +3973,7 @@ async function connected(base, pending, data) {
         arch: typeof os.machine === "function" ? os.machine() : os.arch(),
         harnesses, env: process.env.CI ? "ci" : "", detail: "",
         ran_by: who.ran_by, agent: who.agent, via: "connect",
+        ...answersOf(pending),
       }, AFTER_TIMEOUT_MS, key.startsWith("gsk_") ? key : "");
     } catch {}
   }
@@ -3796,15 +4242,21 @@ if [ "$HAS_CLAUDE" = true ]; then
     echo '{}' > "$CLAUDE_SETTINGS"
   fi
 
+  CLAUDE_COVERED=true
   if [ "$CLAUDE_PLUGIN_OK" = true ]; then
     # The plugin's hooks.json now governs — REMOVE any direct govern.mjs
     # entries a previous installer wrote, or every tool call is governed
     # (and logged) twice. Preserves all non-ACP hooks.
-    node -e "
+    if ! _acp_json_ok "$CLAUDE_SETTINGS"; then
+      if _acp_names "$CLAUDE_SETTINGS" "govern.mjs"; then
+        echo "  ${C_RED}!${C_RESET} [Claude Code] ~/.claude/settings.json is not plain JSON (comments, or a typo). The installer left it unchanged so that no setting is lost."
+        echo "     Remove the hooks in it that run govern.mjs yourself: the plugin does the same, so each call is checked twice."
+      fi
+    else node -e "
       const fs = require('fs');
       const p = process.argv[1];
       let s = {};
-      try { s = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+      try { s = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
       if (s.hooks) {
         const isGovernEntry = (e) =>
           Array.isArray(e.hooks) && e.hooks.some(h => typeof h.command === 'string' && h.command.includes('govern.mjs'));
@@ -3813,7 +4265,7 @@ if [ "$HAS_CLAUDE" = true ]; then
         }
       }
       fs.writeFileSync(p, JSON.stringify(s, null, 2));
-    " "$(_acp_np "$CLAUDE_SETTINGS")"
+    " "$(_acp_np "$CLAUDE_SETTINGS")"; fi
     # The plugin bundles the ACP MCP server — drop the legacy user-scope
     # registration so the tools don't appear twice.
     CLAUDE_JSON="$HOME/.claude.json"
@@ -3822,7 +4274,7 @@ if [ "$HAS_CLAUDE" = true ]; then
         const fs = require('fs');
         const p = process.argv[1];
         let c = {};
-        try { c = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+        try { c = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
         if (c.mcpServers && c.mcpServers.acp) { delete c.mcpServers.acp; fs.writeFileSync(p, JSON.stringify(c, null, 2)); }
       " "$(_acp_np "$CLAUDE_JSON")"
     fi
@@ -3925,11 +4377,14 @@ if [ "$HAS_CLAUDE" = true ]; then
     else
       ACP_FALLBACK_EVENTS="['PreToolUse', 'PostToolUse']"
     fi
-    node -e "
+    if ! _acp_json_ok "$CLAUDE_SETTINGS"; then
+      if ! _acp_hooks_left "Claude Code" "$CLAUDE_SETTINGS" PreToolUse PostToolUse \
+        '{ "matcher": ".*", "hooks": [{ "type": "command", "command": "env ACP_CLIENT=claude-code-plugin node $HOME/.acp/govern.mjs", "timeout": 5 }] }'; then CLAUDE_COVERED=false; fi
+    else node -e "
       const fs = require('fs');
       const p = process.argv[1];
       let s = {};
-      try { s = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+      try { s = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
       s.hooks = s.hooks || {};
       const hookEntry = {
         matcher: '.*',
@@ -3950,22 +4405,23 @@ if [ "$HAS_CLAUDE" = true ]; then
         if (events.includes(ev)) s.hooks[ev].push(hookEntry);
       }
       fs.writeFileSync(p, JSON.stringify(s, null, 2));
-    " "$(_acp_np "$CLAUDE_SETTINGS")"
+    " "$(_acp_np "$CLAUDE_SETTINGS")"; fi
     CLAUDE_JSON="$HOME/.claude.json"
     [ -f "$CLAUDE_JSON" ] || echo '{}' > "$CLAUDE_JSON"
-    node -e "
+    if ! _acp_json_ok "$CLAUDE_JSON"; then _acp_mcp_left "Claude Code" "$CLAUDE_JSON"
+    else node -e "
       const fs = require('fs');
       const p = process.argv[1];
       let c = {};
-      try { c = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+      try { c = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
       c.mcpServers = c.mcpServers || {};
       c.mcpServers.acp = {
         command: 'sh',
         args: ['-c', 'exec npx -y mcp-remote https://api.agenticcontrolplane.com/mcp --header \"Authorization: Bearer \$(cat ~/.acp/credentials)\"'],
       };
       fs.writeFileSync(p, JSON.stringify(c, null, 2));
-    " "$(_acp_np "$CLAUDE_JSON")"
-    echo "  ${C_GREEN}✓${C_RESET} [Claude Code] hooks + MCP registered directly (plugin CLI unavailable — update Claude Code for auto-updates)"
+    " "$(_acp_np "$CLAUDE_JSON")"; fi
+    if [ "$CLAUDE_COVERED" = true ]; then echo "  ${C_GREEN}✓${C_RESET} [Claude Code] hooks registered directly (plugin CLI unavailable — update Claude Code for auto-updates)"; fi
   fi
 
   # ── Double-governance check ───────────────────────────
@@ -4426,7 +4882,7 @@ EOF
   echo "  ${C_GREEN}✓${C_RESET} [Claude Code] ~/.claude/CLAUDE.md directive installed — agents launch claude-acp for priced sessions"
   fi # LOCAL_MODE=false (cost X-ray wrapper)
 
-  INSTALLED="${INSTALLED:+$INSTALLED, }Claude Code"
+  if [ "$CLAUDE_COVERED" = true ]; then INSTALLED="${INSTALLED:+$INSTALLED, }Claude Code"; fi
 fi
 
 # ── Step 1b: Cursor setup ────────────────────────────────────────────
@@ -4440,11 +4896,17 @@ if [ "$HAS_QWEN" = true ]; then
   if [ ! -f "$QWEN_SETTINGS" ]; then
     echo '{}' > "$QWEN_SETTINGS"
   fi
-  node -e "
+  if ! _acp_json_ok "$QWEN_SETTINGS"; then
+    if _acp_hooks_left "Qwen Code" "$QWEN_SETTINGS" PreToolUse PostToolUse \
+      '{ "matcher": "*", "hooks": [{ "type": "command", "name": "acp", "command": "env ACP_CLIENT=qwen-code node $HOME/.acp/govern.mjs", "timeout": 5000 }] }'; then
+      INSTALLED="${INSTALLED:+$INSTALLED, }Qwen Code"
+    fi
+    _acp_mcp_left "Qwen Code" "$QWEN_SETTINGS"
+  else node -e "
     const fs = require('fs');
     const p = process.argv[1];
     let cfg = {};
-    try { cfg = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+    try { cfg = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
     cfg.hooks = cfg.hooks || {};
     // Qwen Code: matcher '*' = every tool; timeout is milliseconds.
     const hookEntry = {
@@ -4469,7 +4931,7 @@ if [ "$HAS_QWEN" = true ]; then
     fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
   " "$(_acp_np "$QWEN_SETTINGS")"
   echo "  ${C_GREEN}✓${C_RESET} [Qwen Code] PreToolUse + PostToolUse hooks + MCP connector registered in ~/.qwen/settings.json"
-  INSTALLED="${INSTALLED:+$INSTALLED, }Qwen Code"
+  INSTALLED="${INSTALLED:+$INSTALLED, }Qwen Code"; fi
   echo ""
 fi
 
@@ -4518,11 +4980,16 @@ if [ "$HAS_CURSOR" = true ]; then
     echo '{}' > "$CURSOR_HOOKS"
   fi
   # Idempotent merge. Cursor's hook keys are lowercase.
-  node -e "
+  if ! _acp_json_ok "$CURSOR_HOOKS"; then
+    if _acp_hooks_left "Cursor" "$CURSOR_HOOKS" preToolUse postToolUse \
+      '{ "matcher": ".*", "hooks": [{ "type": "command", "command": "env ACP_CLIENT=cursor node $HOME/.acp/govern.mjs", "timeout": 5 }] }'; then
+      INSTALLED="${INSTALLED:+$INSTALLED, }Cursor"
+    fi
+  else node -e "
     const fs = require('fs');
     const p = process.argv[1];
     let cfg = {};
-    try { cfg = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+    try { cfg = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
     cfg.hooks = cfg.hooks || {};
     const hookEntry = {
       matcher: '.*',
@@ -4539,16 +5006,18 @@ if [ "$HAS_CURSOR" = true ]; then
     fs.writeFileSync(p, JSON.stringify(cfg, null, 2));
   " "$(_acp_np "$CURSOR_HOOKS")"
   echo "  ${C_GREEN}✓${C_RESET} [Cursor] preToolUse + postToolUse hooks registered"
+  INSTALLED="${INSTALLED:+$INSTALLED, }Cursor"; fi
 
   # ACP introspection MCP — same mcp-remote stdio shape as Claude Code,
   # into Cursor's ~/.cursor/mcp.json.
   CURSOR_MCP="$HOME/.cursor/mcp.json"
   [ -f "$CURSOR_MCP" ] || echo '{}' > "$CURSOR_MCP"
-  node -e "
+  if ! _acp_json_ok "$CURSOR_MCP"; then _acp_mcp_left "Cursor" "$CURSOR_MCP"
+  else node -e "
     const fs = require('fs');
     const p = process.argv[1];
     let c = {};
-    try { c = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+    try { c = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
     c.mcpServers = c.mcpServers || {};
     c.mcpServers.acp = {
       command: 'sh',
@@ -4556,8 +5025,7 @@ if [ "$HAS_CURSOR" = true ]; then
     };
     fs.writeFileSync(p, JSON.stringify(c, null, 2));
   " "$(_acp_np "$CURSOR_MCP")"
-  echo "  ${C_GREEN}✓${C_RESET} [Cursor] ACP introspection MCP registered"
-  INSTALLED="${INSTALLED:+$INSTALLED, }Cursor"
+  echo "  ${C_GREEN}✓${C_RESET} [Cursor] ACP introspection MCP registered"; fi
 fi
 
 # ── Step 1c: Codex CLI setup ──────────────────────────────────────────
@@ -4585,7 +5053,16 @@ if [ "$HAS_CODEX" = true ]; then
 
   # Idempotent: only touch config.toml if the right flag isn't already set.
   # Uses node for string manipulation; avoids a TOML parser dependency.
-  node -e "
+  # A file that exists but cannot be read is never taken for an empty one.
+  CODEX_COVERED=true; CODEX_TOML_OK=true
+  if [ ! -r "$CODEX_TOML" ] || [ ! -w "$CODEX_TOML" ]; then
+    CODEX_COVERED=false; CODEX_TOML_OK=false; _acp_left "Codex"
+    echo "  ${C_RED}!${C_RESET} [Codex] Not governed yet: no permission to read and change $CODEX_TOML. The installer left it unchanged."
+    echo "     Fix its permissions and run this again, or add this to it yourself:"
+    echo "       [features]"
+    echo "       hooks = true          (codex_hooks = true before Codex 0.145)"
+    echo "     The MCP server and cost X-ray blocks are at https://agenticcontrolplane.com/integrations/codex"
+  else node -e "
     const fs = require('fs');
     const p = process.argv[1];
     const ver = process.argv[2] || '';
@@ -4613,7 +5090,7 @@ if [ "$HAS_CODEX" = true ]; then
     }
     if (!src.endsWith('\n')) src += '\n';
     fs.writeFileSync(p, src);
-  " "$(_acp_np "$CODEX_TOML")" "$CODEX_VER"
+  " "$(_acp_np "$CODEX_TOML")" "$CODEX_VER"; fi
 
   # Add [mcp_servers.acp] block if not present. Uses sh -c so the
   # Authorization header reads ~/.acp/credentials at runtime — no install-
@@ -4623,7 +5100,7 @@ if [ "$HAS_CODEX" = true ]; then
   # the hosted gateway. --local wires neither — local mode must make zero
   # network calls. The PreToolUse/PostToolUse hooks (registered below) are
   # unaffected either way and cover every local tool call, not just shell commands.
-  if [ "$LOCAL_MODE" = false ] && ! grep -q "^\[mcp_servers\.acp\]" "$CODEX_TOML"; then
+  if [ "$LOCAL_MODE" = false ] && [ "$CODEX_TOML_OK" = true ] && ! grep -q "^\[mcp_servers\.acp\]" "$CODEX_TOML"; then
     cat >> "$CODEX_TOML" << 'MCPBLOCK'
 
 [mcp_servers.acp]
@@ -4646,7 +5123,7 @@ MCPBLOCK
   # (hero copy) and /integrations/codex (both agree on it).
   # Cloud-only: same reasoning as the MCP connector above — it's a hosted
   # proxy, so --local skips it.
-  if [ "$LOCAL_MODE" = false ] && ! grep -q "^\[model_providers\.acp\]" "$CODEX_TOML"; then
+  if [ "$LOCAL_MODE" = false ] && [ "$CODEX_TOML_OK" = true ] && ! grep -q "^\[model_providers\.acp\]" "$CODEX_TOML"; then
     cat >> "$CODEX_TOML" << 'PROVIDERBLOCK'
 
 [model_providers.acp]
@@ -4670,11 +5147,14 @@ PROVIDERBLOCK
   # Same JSON shape as Claude Code settings.json.
   CODEX_HOOKS="$HOME/.codex/hooks.json"
   [ -f "$CODEX_HOOKS" ] || echo '{}' > "$CODEX_HOOKS"
-  node -e "
+  if ! _acp_json_ok "$CODEX_HOOKS"; then
+    if ! _acp_hooks_left "Codex" "$CODEX_HOOKS" PreToolUse PostToolUse \
+      '{ "matcher": ".*", "hooks": [{ "type": "command", "command": "env ACP_CLIENT=codex ACP_HARNESS=codex node $HOME/.acp/govern.mjs", "timeout": 5 }] }'; then CODEX_COVERED=false; fi
+  else node -e "
     const fs = require('fs');
     const p = process.argv[1];
     let s = {};
-    try { s = JSON.parse(fs.readFileSync(p, 'utf8')); } catch {}
+    try { s = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch {}
     s.hooks = s.hooks || {};
     const hookEntry = {
       matcher: '.*',
@@ -4689,7 +5169,7 @@ PROVIDERBLOCK
       s.hooks[ev].push(hookEntry);
     }
     fs.writeFileSync(p, JSON.stringify(s, null, 2));
-  " "$(_acp_np "$CODEX_HOOKS")"
+  " "$(_acp_np "$CODEX_HOOKS")"; fi
 
   # Write/update ~/.codex/AGENTS.md with the ACP governance directive.
   # Codex reads AGENTS.md at every session start. The PreToolUse/PostToolUse
@@ -4709,8 +5189,10 @@ PROVIDERBLOCK
     '- Do NOT hand-roll `codex -c model_provider=acp`: `[model_providers.acp]` in `~/.codex/config.toml` reads' \
     '  the key from the `ACP_KEY` environment variable, which only the launcher sets. For headless priced runs' \
     '  use `~/.acp/bin/codex-acp exec …`.'
+  if [ "$CODEX_COVERED" = true ]; then
   echo "  [Codex] AGENTS.md directive installed — hooks govern every tool call, acp_check available on request"
   echo "  ${C_GREEN}✓${C_RESET} [Codex] hooks feature enabled + PreToolUse/PostToolUse hooks + MCP connector wired"
+  fi
 
   # ── Cost X-ray wrapper (pricing out of the box) ─────────────────────
   # Same split as Claude Code: hooks + MCP connector govern what Codex
@@ -4735,7 +5217,7 @@ EOF
   acp_write_launcher codex-acp codex ACP_KEY codex "$CODEX_LAUNCH"
   echo "  ${C_GREEN}✓${C_RESET} [Codex] Cost X-ray wrapper installed: codex-acp"
   [ "$ADDED_PATH" = true ] && echo "  ${C_DIM}Added ~/.acp/bin to PATH (open a new terminal to pick it up)${C_RESET}"
-  else
+  elif [ "$CODEX_COVERED" = true ]; then
   echo "  ${C_GREEN}✓${C_RESET} [Codex] hooks feature enabled + PreToolUse/PostToolUse hooks (local: shell commands governed on-device)"
   fi # LOCAL_MODE (Codex cloud wiring)
   # Codex gates hooks behind a one-time review (its hook trust store):
@@ -4745,20 +5227,80 @@ EOF
   echo "  ${C_RED}!${C_RESET} [Codex] One-time step: run ${C_DIM}/hooks${C_RESET} inside Codex and trust the ACP hook."
   echo "    Codex silently skips hooks it hasn't reviewed — until you do this, Codex is not governed."
   echo "    Re-run this installer and you must trust it again — the hash covers the hook command."
-  INSTALLED="${INSTALLED:+$INSTALLED, }Codex"
+  if [ "$CODEX_COVERED" = true ]; then INSTALLED="${INSTALLED:+$INSTALLED, }Codex (needs /hooks)"; fi
 fi
 
 # ── Step 1d: OpenClaw setup ───────────────────────────────────────────
 ACP_STEP="openclaw"
 
-if [ "$HAS_OPENCLAW" = true ]; then
+if [ "$HAS_OPENCLAW" = true ] && [ "$LOCAL_MODE" = true ]; then
+  # The npm plugin pinned here has no local mode: it would send calls to a
+  # workspace that does not exist. Say so rather than claim coverage.
+  echo "  ${C_DIM}[OpenClaw] not covered in local mode yet — connect a workspace to govern it${C_RESET}"
+  # Not set up: keep it out of the harness list, the beacon and the restart lines.
+  HAS_OPENCLAW=false
+elif [ "$HAS_OPENCLAW" = true ]; then
   echo "  [OpenClaw] Installing the ACP plugin..."
-  openclaw plugins install @agenticcontrolplane/openclaw 2>/dev/null && {
-    echo "  ${C_GREEN}✓${C_RESET} [OpenClaw] Plugin installed"
-    INSTALLED="${INSTALLED:+$INSTALLED, }OpenClaw"
-  } || {
-    echo "  ${C_RED}✗${C_RESET} [OpenClaw] Plugin install failed — try: openclaw plugins install @agenticcontrolplane/openclaw"
+  # OpenClaw 2026.12+ resolves a bare package name on ClawHub, so ask for npm
+  # explicitly. --force confirms the non-ClawHub source and
+  # --accept-capabilities the plugin's declared hooks; without them a
+  # non-interactive install stops at a prompt and installs nothing. Exit codes
+  # are not trusted (a consent stop exits 0): success = the plugin is listed,
+  # enabled, and at the pinned version. The bare-name fallback runs only when
+  # the npm: attempt was refused as an unknown source/option (older OpenClaw);
+  # on a newer OpenClaw a bare name resolves on ClawHub, where another
+  # publisher could hold the same id.
+  # State: ok | disabled | stale:VERSION | missing | unconfirmed (no --json).
+  _acp_oc_state() {
+    _oc_json="$(openclaw plugins list --json </dev/null 2>/dev/null)" || _oc_json=""
+    _oc_res=""
+    if [ -n "$_oc_json" ]; then
+      _oc_res="$(printf '%s' "$_oc_json" | ACP_PIN="$ACP_PIN_OPENCLAW" node -e '
+let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{
+let j;try{j=JSON.parse(s)}catch(e){console.log("nojson");return}
+const a=Array.isArray(j)?j:(Array.isArray(j&&j.plugins)?j.plugins:null);
+if(!a){console.log("nojson");return}
+const p=a.find(x=>x&&(x.id==="acp-governance"||x.name==="acp-governance"));
+if(!p){console.log("nojson");return}
+if(p.enabled===false||/disabled/i.test(String(p.status||""))){console.log("disabled");return}
+const v=String(p.version||"");
+console.log(v===process.env.ACP_PIN?"ok":(v?"stale:"+v:"unconfirmed"))})' 2>/dev/null)" || _oc_res=""
+    fi
+    case "$_oc_res" in
+      ok|disabled|unconfirmed|stale:*) printf '%s' "$_oc_res"; return 0 ;;
+    esac
+    if openclaw plugins list </dev/null 2>/dev/null | grep -q 'acp-governance'; then
+      printf '%s' unconfirmed
+    else
+      printf '%s' missing
+    fi
   }
+  _oc_out="$(openclaw plugins install "npm:@agenticcontrolplane/openclaw@$ACP_PIN_OPENCLAW" --pin --force --accept-capabilities </dev/null 2>&1)" || true
+  _oc_state="$(_acp_oc_state)"
+  if [ "$_oc_state" != ok ] && [ "$_oc_state" != unconfirmed ] \
+     && printf '%s' "$_oc_out" | grep -Eiq 'unknown (source|option|flag|protocol|scheme|spec)|unrecogni[sz]ed|unsupported (source|spec|option)|invalid (source|spec)'; then
+    openclaw plugins install "@agenticcontrolplane/openclaw@$ACP_PIN_OPENCLAW" </dev/null >/dev/null 2>&1 || true
+    _oc_state="$(_acp_oc_state)"
+  fi
+  case "$_oc_state" in
+    ok|unconfirmed)
+      echo "  ${C_GREEN}✓${C_RESET} [OpenClaw] Plugin installed (from npm; OpenClaw shows it as outside ClawHub review)"
+      if [ "$_oc_state" = unconfirmed ]; then
+        echo "    ${C_DIM}Could not confirm version or enabled state (no plugins list --json here); check: openclaw plugins list${C_RESET}"
+      fi
+      echo "    ${C_DIM}This installer accepted OpenClaw's capability consent on your behalf: the plugin governs every OpenClaw tool call (checks it against your rules and records it).${C_RESET}"
+      INSTALLED="${INSTALLED:+$INSTALLED, }OpenClaw"
+      ;;
+    disabled)
+      echo "  ${C_RED}✗${C_RESET} [OpenClaw] Plugin is installed but disabled, so OpenClaw is not governed — enable it: openclaw plugins enable acp-governance"
+      ;;
+    stale:*)
+      echo "  ${C_RED}✗${C_RESET} [OpenClaw] Plugin install failed — OpenClaw still lists version ${_oc_state#stale:}, not $ACP_PIN_OPENCLAW. Try: openclaw plugins install npm:@agenticcontrolplane/openclaw@$ACP_PIN_OPENCLAW --pin --force --accept-capabilities"
+      ;;
+    *)
+      echo "  ${C_RED}✗${C_RESET} [OpenClaw] Plugin install failed — try: openclaw plugins install npm:@agenticcontrolplane/openclaw@$ACP_PIN_OPENCLAW --force --accept-capabilities"
+      ;;
+  esac
 fi
 
 # ── Step 1e: opencode setup ───────────────────────────────────────────
@@ -4773,7 +5315,7 @@ fi
 if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
   echo "  [opencode] Registering governance plugin..."
 
-  # opencode governs via the published acp-opencode plugin (npm), which it
+  # opencode governs via the published @agenticcontrolplane/opencode plugin (npm), which it
   # auto-installs from its own config on next start. Unlike Claude Code /
   # Cursor / Codex (which shell out to ~/.acp/govern.mjs), opencode runs the
   # plugin's hooks in-process: permission.ask (allow/deny/ask), a deny
@@ -4787,11 +5329,23 @@ if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
   # npm plugin doesn't end up governing every tool call twice.
   rm -f "$HOME/.config/opencode/plugin/acp-govern.ts"
 
-  node -e '
+  if ! _acp_json_ok "$OPENCODE_JSON" && _acp_names "$OPENCODE_JSON" "@agenticcontrolplane/opencode"; then
+    echo "  [opencode] $OPENCODE_JSON is not plain JSON, and it already names the ACP plugin. Left unchanged."
+    INSTALLED="${INSTALLED:+$INSTALLED, }opencode"
+  elif ! _acp_json_ok "$OPENCODE_JSON"; then
+    _acp_left "opencode"
+    echo "  ${C_RED}!${C_RESET} [opencode] Not governed yet: $OPENCODE_JSON is not plain JSON (comments, or a typo)."
+    echo "     The installer left it unchanged so that no setting is lost. Add these to it yourself:"
+    echo '       "plugin": ["@agenticcontrolplane/opencode"]'
+    echo '       "permission": { "bash": "ask", "edit": "ask", "webfetch": "ask" }'
+    echo "     If it already has a \"plugin\" or \"permission\" entry, add to that one. Then restart opencode."
+    echo "     If it lists \"acp-opencode\", remove that entry: it is the old name of this plugin."
+    echo "     For opencode-acp, add the \"acp\" provider too: https://agenticcontrolplane.com/integrations/opencode"
+  else node -e '
     const fs = require("fs");
     const p = process.argv[1];
     let c = {};
-    try { c = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+    try { c = JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "")); } catch {}
     c.plugin = Array.isArray(c.plugin) ? c.plugin : [];
     // The npm package is @agenticcontrolplane/opencode. "acp-opencode" is the
     // OLD name: deprecated on npm at 0.2.1 ("Renamed to @agenticcontrolplane/opencode"),
@@ -4801,9 +5355,15 @@ if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
     // the existing order and any options tuple attached to it. (No apostrophes
     // in this block: it lives inside a single-quoted node -e string.)
     const PKG = "@agenticcontrolplane/opencode";
-    const isOurs = (e) => e === "acp-opencode" || e === PKG || (Array.isArray(e) && (e[0] === "acp-opencode" || e[0] === PKG));
-    c.plugin = c.plugin.map((e) => (e === "acp-opencode" ? PKG : Array.isArray(e) && e[0] === "acp-opencode" ? [PKG, ...e.slice(1)] : e));
-    if (!c.plugin.some(isOurs)) c.plugin.push(PKG);
+    // Both names, with or without a version. One entry of ours is kept: the one
+    // that carries options, if there is one. Same rule as install.ps1.
+    const nameOf = (e) => String(Array.isArray(e) ? e[0] : e);
+    const isOld = (e) => /^acp-opencode(@|$)/.test(nameOf(e));
+    const isOurs = (e) => /^@agenticcontrolplane\/opencode(@|$)/.test(nameOf(e));
+    c.plugin = c.plugin.map((e) => (isOld(e) ? (Array.isArray(e) ? [PKG, ...e.slice(1)] : PKG) : e));
+    const keep = Math.max(c.plugin.findIndex(isOurs), c.plugin.findIndex((e) => Array.isArray(e) && isOurs(e)));
+    c.plugin = c.plugin.filter((e, i) => !isOurs(e) || i === keep);
+    if (keep === -1) c.plugin.push(PKG);
     // permission "ask" is what lets ACP allow/ask reach a tool call; fill gaps
     // only, never override a choice the user set deliberately.
     c.permission = c.permission || {};
@@ -4840,7 +5400,7 @@ if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
     INSTALLED="${INSTALLED:+$INSTALLED, }opencode"
   } || {
     echo "  ${C_RED}✗${C_RESET} [opencode] Config update failed — add \"plugin\": [\"@agenticcontrolplane/opencode\"] to $OPENCODE_JSON"
-  }
+  }; fi
 
   # opencode-acp — same shared launcher template as claude-acp / codex-acp.
   # The plugin and the provider block above both read ACP_BEARER_TOKEN.
@@ -4941,11 +5501,19 @@ EOF
     PI_MODELS="$HOME/.pi/agent/models.json"
     mkdir -p "$HOME/.pi/agent"
     [ -f "$PI_MODELS" ] || printf '{}\n' > "$PI_MODELS"
-    node -e '
+    _pi_models_note="acp provider in models.json, "
+    if ! _acp_json_ok "$PI_MODELS" && _acp_names "$PI_MODELS" "api.agenticcontrolplane.com"; then
+      _pi_models_note=""
+      echo "  [pi] $PI_MODELS is not plain JSON, and it already names the ACP provider. Left unchanged."
+    elif ! _acp_json_ok "$PI_MODELS"; then
+      _pi_models_note=""
+      echo "  ${C_RED}!${C_RESET} [pi] $PI_MODELS is not plain JSON (comments, or a typo). The installer left it unchanged so that no setting is lost."
+      echo "     pi-acp needs the \"acp\" provider in it. Add it yourself: https://agenticcontrolplane.com/integrations/pi"
+    else node -e '
       const fs = require("fs");
       const p = process.argv[1];
       let c = {};
-      try { c = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+      try { c = JSON.parse(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "")); } catch {}
       c.providers = c.providers || {};
       if (!c.providers.acp) {
         c.providers.acp = {
@@ -4957,7 +5525,7 @@ EOF
         };
         fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
       }
-    ' "$(_acp_np "$PI_MODELS")" 2>/dev/null || echo "  ${C_RED}✗${C_RESET} [pi] Could not update $PI_MODELS — add the acp provider from /integrations/pi by hand"
+    ' "$(_acp_np "$PI_MODELS")" 2>/dev/null || echo "  ${C_RED}✗${C_RESET} [pi] Could not update $PI_MODELS — add the acp provider from /integrations/pi by hand"; fi
     PI_LAUNCH=$(cat << 'EOF'
 pi --model "acp/${ACP_PI_MODEL:-gemini-3.5-flash}" "$@"
 EOF
@@ -4966,7 +5534,7 @@ EOF
     acp_write_directive "$HOME/.pi/agent/AGENTS.md" "pi" "~/.acp/bin/pi-acp" pi \
       '- **Tool calls** are governed by the ACP extension in ~/.pi/agent/extensions. Nothing extra to do.' \
       '- The `acp` provider is already in `~/.pi/agent/models.json`; do not add it again — the launcher passes `--model acp/<id>`.'
-    echo "  ${C_GREEN}✓${C_RESET} [pi] Cost X-ray wrapper installed: pi-acp (+ acp provider in models.json, ~/.pi/agent/AGENTS.md directive)"
+    echo "  ${C_GREEN}✓${C_RESET} [pi] Cost X-ray wrapper installed: pi-acp (+ ${_pi_models_note}~/.pi/agent/AGENTS.md directive)"
   fi
 
   # Prime Agent (pi fork) — providers are registered by extensions
@@ -5093,15 +5661,18 @@ if [ "$LOCAL_MODE" = true ]; then
   if [ ! -f "$CONFIG_DIR/policy.json" ]; then
     cat > "$CONFIG_DIR/policy.json" << 'POLICY'
 {
-  "_comment": "Local ACP policy — edit freely. decide.mjs walks keys most-specific → least (e.g. Bash.curl.api.github.com → Bash.curl → Bash). Values: allow | ask | deny. The safety floor applies regardless of this file: rm -rf on your home or root, mkfs, dd onto a disk, and fork bombs are always denied; force-push, destructive SQL, piping a download into a shell, and a recursive delete outside the working directory are always held for your approval (a deny here can tighten that, nothing can loosen it). 'default' applies when no rule matches. 'contextGuard' sizes whole-file reads (Read, cat, head, tail, less, more) before they happen: mode shadow only records what a read over maxLines would have put into context (see ~/.acp/audit.jsonl → contextGuard.estTokens); set mode to enforce to block them with a steer toward offset/limit, grep, or a subagent.",
+  "_comment": "Local ACP policy — edit freely. decide.mjs walks keys most-specific → least (e.g. Bash.curl.api.github.com → Bash.curl → Bash). Values: allow | ask | deny. The safety floor applies regardless of this file: rm -rf on your home or root, mkfs, dd onto a disk, and fork bombs are always denied; force-push, destructive SQL, piping a download into a shell, and a recursive delete outside the working directory are always held for your approval (a deny here can tighten that, nothing can loosen it). 'default' applies when no rule matches. 'shippedDefaults' names the rules that came with the install: when nobody is there to approve (a headless or bypass run), a plain cleanup of a build folder or a plain download still runs under them instead of being refused; take a name out to make its rule strict. 'contextGuard' sizes whole-file reads (Read, cat, head, tail, less, more) before they happen: mode shadow only records what a read over maxLines would have put into context (see ~/.acp/audit.jsonl → contextGuard.estTokens); set mode to enforce to block them with a steer toward offset/limit, grep, or a subagent.",
   "default": "allow",
   "rules": {
     "Bash.rm": "ask",
     "Bash.curl": "ask",
+    "Bash.pkill": "ask",
+    "Bash.killall": "ask",
     "Bash.git.push": "ask",
     "Bash.chmod": "ask",
     "Bash.chown": "ask"
   },
+  "shippedDefaults": ["Bash.rm", "Bash.curl", "Bash.pkill", "Bash.killall", "Bash.git.push", "Bash.chmod", "Bash.chown"],
   "contextGuard": {
     "maxLines": 350,
     "mode": "shadow",
@@ -5112,7 +5683,8 @@ POLICY
   fi
   echo ""
   echo "  ${C_GREEN}ALLOW${C_RESET}  local mode active — no account, nothing leaves your machine"
-  echo "  ${C_DIM}Hooks installed for:${C_RESET} $INSTALLED"
+  echo "  ${C_DIM}Hooks installed for:${C_RESET} ${INSTALLED:-none yet}"
+  _acp_left_line
   [ "$HAS_CODEX" = true ] && echo "  ${C_DIM}Codex note: PreToolUse/PostToolUse hooks cover every local tool call, not just shell commands.${C_RESET}"
   echo ""
   echo "  Decisions run on-device from ${C_DIM}~/.acp/policy.json${C_RESET} (edit it — allow / ask / deny)."
@@ -5150,13 +5722,42 @@ if [ "$UPDATE_MODE" = true ]; then
     exit 1
   fi
   echo ""
-  echo "  ${C_GREEN}✓${C_RESET} Updated. Hooks installed for: $INSTALLED"
+  echo "  ${C_GREEN}✓${C_RESET} Updated. Hooks installed for: ${INSTALLED:-none yet}"
+_acp_left_line
   echo "  Credentials unchanged (~/.acp/credentials)."
   echo ""
   exit 0
 fi
 
-if [ -f "$CREDS_FILE" ] && { [ "$ACP_NONBLOCK" != true ] || [ -n "$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')" ]; }; then
+if [ -n "$_ACP_KEY_ENV" ]; then
+  # The key was checked at the start. Save it; the device flow below is skipped.
+  ACP_STEP="key_env"
+  mkdir -p "$CONFIG_DIR"
+  chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+  _acp_old_key="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
+  _acp_backed_up=false
+  if [ "$_ACP_KEY_REPLACE_OTHER" = true ] && [ -f "$CREDS_FILE" ]; then
+    # ACP_INSTALL_FORCE=1 replaced another workspace's key: keep the old file
+    # next to it (one backup, overwritten each time).
+    ( umask 077; cat "$CREDS_FILE" > "$CREDS_FILE.bak" )
+    chmod 600 "$CREDS_FILE.bak" 2>/dev/null || true
+    _acp_backed_up=true
+  fi
+  ( umask 077; printf '%s\n' "$_ACP_KEY_ENV" > "$CREDS_FILE" )
+  chmod 600 "$CREDS_FILE" 2>/dev/null || true
+  echo ""
+  echo "  ${C_GREEN}✓${C_RESET} Key from ACP_INSTALL_KEY saved to ~/.acp/credentials. No browser approval needed."
+  if [ "$_acp_backed_up" = true ]; then
+    echo "  ACP_INSTALL_FORCE=1: replaced the key for workspace $_ACP_KEY_OLD_WS. The old file is saved as ~/.acp/credentials.bak."
+  elif [ -n "$_acp_old_key" ] && [ "$_acp_old_key" != "$_ACP_KEY_ENV" ]; then echo "  Replaced the key that was already saved there."; fi
+  _acp_old_key=""
+  if [ -z "$ACP_ONLY" ]; then echo "  ${C_DIM}Set up for: $INSTALLED. To narrow it: --only=claude-code${C_RESET}"; fi
+fi
+
+# The key is the first line of the file. An empty or blank one is no key, in
+# every kind of run: the sign-in below follows as if there were no file.
+CREDS_BEFORE="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
+if [ -z "$_ACP_KEY_ENV" ] && [ -n "$CREDS_BEFORE" ]; then
   echo "  Credentials already configured."
   echo ""
   # No TTY (an agent re-running the installer for its user, CI, a piped
@@ -5176,7 +5777,9 @@ if [ -f "$CREDS_FILE" ] && { [ "$ACP_NONBLOCK" != true ] || [ -n "$(head -n 1 "$
   echo ""
   if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     echo ""
-    echo "  You're all set. View your audit logs:"
+    if [ "$ACP_NONBLOCK" = true ]; then echo "  Hooks installed for: ${INSTALLED:-none yet}"; fi
+    if [ -n "$NOT_COVERED" ]; then _acp_left_line; echo "  View your audit logs:"
+    else echo "  You're all set. View your audit logs:"; fi
     echo "  $DASHBOARD_BASE/activity"
     echo ""
     # Hooks were rewritten with the existing key, so this is a finished
@@ -5191,19 +5794,15 @@ if [ -f "$CREDS_FILE" ] && { [ "$ACP_NONBLOCK" != true ] || [ -n "$(head -n 1 "$
   fi
 fi
 
-# Snapshot any pre-existing key so the verify step below can tell a
-# freshly pasted key apart from one left over before a reconfigure.
-CREDS_BEFORE=""
-if [ -f "$CREDS_FILE" ]; then
-  CREDS_BEFORE="$(cat "$CREDS_FILE" 2>/dev/null || true)"
-fi
+# From here CREDS_BEFORE is a key being replaced (a reconfigure), or empty.
 
 # ── Done ──────────────────────────────────────────────────────────────
 
 echo ""
 if [ "$ACP_NONBLOCK" != true ]; then
 echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Hooks installed for: $INSTALLED"
+echo "  Hooks installed for: ${INSTALLED:-none yet}"
+_acp_left_line
 echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 fi
@@ -5220,6 +5819,8 @@ ACP_STEP="device_flow"
 # original paste flow unfixable on Windows and in curl|bash).
 KEY_SEEN=false
 ACP_UNGOVERNED=false
+if [ -n "$_ACP_KEY_ENV" ]; then KEY_SEEN=true; fi
+if [ -z "$_ACP_KEY_ENV" ]; then  # device flow: skipped when ACP_INSTALL_KEY supplied the key
 # Seconds to wait for the approval. The code itself lives 15 minutes, and
 # the code is saved for acp-connect, so a later approval still finishes; but
 # a curl|bash must not hang indefinitely if the person walks away. 300 was
@@ -5235,7 +5836,7 @@ if [ "$ACP_VIA" = npx ]; then
 else
   _acp_connect_cmd="node ~/.acp/bin/acp-connect"
 fi
-_acp_harness_list="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/g; s/ /-/g')"
+_acp_harness_list="$(_acp_harness_names)"
 
 # Save the code for acp-connect: DEVICE_INFO on stdin (never argv: argv is
 # readable via ps). The file is removed and then created new, so a link
@@ -5243,7 +5844,7 @@ _acp_harness_list="$(printf '%s' "${TARGETS:-}" | tr 'A-Z' 'a-z' | sed 's/ + /,/
 _acp_save_pending() {
   node -e '
     const fs = require("fs");
-    const [file, apiBase, client, rev, harnesses, ranBy, agent, via] = process.argv.slice(1);
+    const [file, apiBase, client, rev, harnesses, ranBy, agent, via, floor, enforcement] = process.argv.slice(1);
     const [userCode, url, deviceCode, interval, expiresIn] = fs.readFileSync(0, "utf8").split("\t");
     if (!deviceCode || !userCode) process.exit(1);
     // acp-connect accepts only a code of this shape and a web address.
@@ -5253,11 +5854,13 @@ _acp_save_pending() {
       interval: Number(interval) || 5, expires_at_ms: Date.now() + (Number(expiresIn) || 900) * 1000,
       api_base: apiBase, client: client || "cli", installer: "sh", installer_rev: rev,
       harnesses, ran_by: ranBy, agent, via,
+      // Typed answers only (empty otherwise), so a late approval still sends them.
+      ...(floor ? { floor } : {}), ...(enforcement ? { enforcement } : {}),
     };
     try { fs.unlinkSync(file); } catch {}
     fs.writeFileSync(file, JSON.stringify(pending) + "\n", { mode: 0o600, flag: "wx" });
     try { fs.chmodSync(file, 0o600); } catch {}
-  ' "$(_acp_np "$CONFIG_DIR/pending-device.json")" "$API_BASE" "$CLIENT_SLUG" "$ACP_INSTALLER_REV" "$_acp_harness_list" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" 2>/dev/null
+  ' "$(_acp_np "$CONFIG_DIR/pending-device.json")" "$API_BASE" "$CLIENT_SLUG" "$ACP_INSTALLER_REV" "$_acp_harness_list" "$ACP_RAN_BY" "$ACP_AGENT_SLUG" "$ACP_VIA" "$ACP_FLOOR" "$ACP_ENFORCEMENT" 2>/dev/null
 }
 
 # A run that does not wait may be run again before the person has approved.
@@ -5417,7 +6020,8 @@ if [ "$ACP_NONBLOCK" = true ]; then
   echo "  ACP is installed but not connected yet"
   echo "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo ""
-  echo "  Set up for: $INSTALLED"
+  echo "  Set up for: ${INSTALLED:-none yet}"
+_acp_left_line
   echo "  A hook now runs before and after each tool call in those tools. Until the"
   echo "  approval is finished, it sends nothing to ACP, and those tools work as before."
   echo ""
@@ -5609,6 +6213,20 @@ else
   echo "    echo 'YOUR_API_KEY' > ~/.acp/credentials"
 fi
 
+# acp-connect in another terminal can finish the same approval: ACP gives the
+# key out once, so this run only sees a code that is used up, or its time ends.
+# Look for a saved key before saying there is none. A used-up code can be
+# seen just before the other command has written the file, so look 3 times.
+if [ "$KEY_SEEN" = false ]; then
+  for _try in 1 2 3; do
+    case "$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')" in gsk_?*) KEY_SEEN=true ;; esac
+    if [ "$KEY_SEEN" = true ] || [ "${_acp_code_dead:-false}" != true ] || [ "$_try" = 3 ]; then break; fi
+    sleep 1
+  done
+fi
+
+fi  # end device flow
+
 # Reconfigure edge: approval didn't complete but a key was already here —
 # verify that one rather than declaring the machine ungoverned.
 if [ "$KEY_SEEN" = false ] && [ -n "$CREDS_BEFORE" ]; then
@@ -5624,8 +6242,8 @@ echo ""
 echo ""
 if [ "$KEY_SEEN" = true ]; then
   ACP_KEY="$(head -n 1 "$CREDS_FILE" 2>/dev/null | tr -d '[:space:]')"
-  HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-    -H "Authorization: Bearer $ACP_KEY" \
+  HTTP_CODE="$(_acp_auth_cfg "$ACP_KEY" | curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -K - \
     "$API_BASE/api/v1/runs?window=6h" 2>/dev/null || true)"
   if [ "$HTTP_CODE" = "200" ] && [ "$ACP_NODE_NET" != ok ]; then
     # The key is good, but Node.js did not get through: save the proxy and
@@ -5670,7 +6288,7 @@ if [ "$KEY_SEEN" = true ]; then
     # step — the same contract the console Coverage card renders. On a fresh
     # workspace there's only the beacon, so print the one-liner instead.
     SLUG="$(printf '%s' "$ACP_KEY" | cut -d_ -f2)"
-    COV_JSON="$(curl -s --max-time 10 -H "Authorization: Bearer $ACP_KEY" "$API_BASE/$SLUG/admin/coverage" 2>/dev/null || true)"
+    COV_JSON="$(_acp_auth_cfg "$ACP_KEY" | curl -s --max-time 10 -K - "$API_BASE/$SLUG/admin/coverage" 2>/dev/null || true)"
     if [ -n "$COV_JSON" ]; then
       printf '%s' "$COV_JSON" | node -e '
         let raw=""; process.stdin.on("data",(d)=>raw+=d);
@@ -5692,9 +6310,22 @@ if [ "$KEY_SEEN" = true ]; then
     fi
   else
     _acp_note verify "${HTTP_CODE:-000}"
+    if [ -n "$_ACP_KEY_ENV" ] && [ "$HTTP_CODE" != 401 ] && [ "$HTTP_CODE" != 403 ]; then
+      # ACP_INSTALL_KEY: the key passed the check at the start; only this
+      # last check failed to get through.
+      echo "  ${C_RED}Couldn't run the last check${C_RESET} (HTTP ${HTTP_CODE:-000})."
+      echo "  ACP accepted ACP_INSTALL_KEY at the start, and the hooks are installed. The last check"
+      echo "  could not reach ACP, so the first governed call was not verified."
+      echo "  ${C_DIM}Confirm your first calls at${C_RESET} $DASHBOARD_BASE/activity"
+    elif [ -n "$_ACP_KEY_ENV" ]; then
+      _ACP_KEY_LATE_REJECT=true
+      echo "  ${C_RED}ACP rejected the key at the last check${C_RESET} (HTTP $HTTP_CODE), though it was accepted at the start."
+      echo "  ${C_DIM}Check that the key is still current at${C_RESET} $DASHBOARD_BASE/settings/api-keys"
+    else
     echo "  ${C_RED}Couldn't verify the key${C_RESET} (HTTP ${HTTP_CODE:-000})."
     echo "  ${C_DIM}Check that ~/.acp/credentials contains exactly the key the page showed,${C_RESET}"
     echo "  ${C_DIM}then confirm your first calls at${C_RESET} $DASHBOARD_BASE/activity"
+    fi
   fi
 else
   # Not fine. Hooks without a key are a silent no-op: govern.mjs finds no
@@ -5740,7 +6371,7 @@ else
   echo "  Then restart your agent and confirm at $DASHBOARD_BASE/activity"
 fi
 echo ""
-if [ "$HAS_CLAUDE" = true ]; then
+if [ "$HAS_CLAUDE" = true ] && ! _acp_is_left "Claude Code"; then
   echo "  Then restart Claude Code (Ctrl+C, then claude --continue)"
   echo ""
   echo "  Claude Code — two ways to run:"
@@ -5748,18 +6379,19 @@ if [ "$HAS_CLAUDE" = true ]; then
   echo "    claude-acp   the above PLUS every model call priced —"
   echo "                 the cost X-ray, billed to your own account"
 fi
-if [ "$HAS_CURSOR" = true ]; then
+if [ "$HAS_CURSOR" = true ] && ! _acp_is_left "Cursor"; then
   echo "  Then restart Cursor to activate the hook"
 fi
-if [ "$HAS_CODEX" = true ]; then
+if [ "$HAS_CODEX" = true ] && ! _acp_is_left "Codex"; then
   echo "  Then restart Codex (Ctrl+C, then codex) to activate the hook"
+  echo "  ${C_RED}!${C_RESET} Codex is not governed until you run ${C_DIM}/hooks${C_RESET} inside Codex and trust the ACP hook (again after each re-run of this installer)."
   echo ""
   echo "  Codex — two ways to run:"
   echo "    codex        tool calls governed + audited (hooks)"
   echo "    codex-acp    the above PLUS every model call priced —"
   echo "                 the cost X-ray, billed to your own account"
 fi
-if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
+if ! _acp_is_left "opencode" && [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
   echo ""
   echo "  opencode — two ways to run:"
   echo "    opencode      tool calls governed + audited (plugin)"
@@ -5768,6 +6400,7 @@ if [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
 fi
 # Same two-line summary for every launcher Step 1f generated.
 for _lb in hermes qwen pi prime grok dsh; do
+  if [ "$_lb" = qwen ] && _acp_is_left "Qwen Code"; then continue; fi
   if [ "$LOCAL_MODE" = false ] && [ -x "$CONFIG_DIR/bin/$_lb-acp" ]; then
     echo ""
     echo "  $_lb — two ways to run:"
@@ -5778,7 +6411,7 @@ done
 if [ "$HAS_OPENCLAW" = true ]; then
   echo "  Then restart OpenClaw to activate the plugin"
 fi
-if [ "$HAS_QWEN" = true ]; then
+if [ "$HAS_QWEN" = true ] && ! _acp_is_left "Qwen Code"; then
   echo "  Then restart Qwen Code (Ctrl+C, then qwen) to activate the hook — headless runs (qwen --prompt) resolve any ask to deny"
 fi
 if [ "$HAS_COPILOT" = true ]; then
@@ -5811,10 +6444,24 @@ fi
 if [ "$ACP_NODE_UNREACHABLE" = true ]; then
   ACP_STEP="node_unreachable"
   ACP_OUTCOME="failed"
+  if [ -n "$_ACP_KEY_ENV" ]; then echo "ACP_STATUS=error"; fi
   exit 3
+fi
+# ACP_INSTALL_KEY was accepted at the start and rejected at the last check
+# (revoked meanwhile, say): a failure, with the same code as a key rejected
+# at the start.
+if [ "$_ACP_KEY_LATE_REJECT" = true ]; then
+  ACP_STEP="key_rejected"
+  ACP_OUTCOME="failed"
+  echo "ACP_STATUS=error"
+  exit 1
 fi
 ACP_STEP="done"
 [ "$UPDATE_MODE" = false ] && _acp_report completed 0 >/dev/null
+# ACP_INSTALL_KEY runs end on a status line. connected also covers a last
+# check that could not reach ACP (said above); a key rejected at the last
+# check ended above.
+if [ -n "$_ACP_KEY_ENV" ]; then echo "ACP_STATUS=connected"; fi
 exit 0
 
 }

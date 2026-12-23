@@ -28,10 +28,10 @@ const INSTALL_SH = readFileSync(join(ROOT, "install.sh"), "utf8");
 
 function extractProviderBlockSnippet() {
   const m = INSTALL_SH.match(
-    /if \[ "\$LOCAL_MODE" = false \] && ! grep -q "\^\\\[model_providers\\\.acp\\\]" "\$CODEX_TOML"; then\n([\s\S]*?\nPROVIDERBLOCK\n)  fi\n/,
+    /if \[ "\$LOCAL_MODE" = false \] && \[ "\$CODEX_TOML_OK" = true \] && ! grep -q "\^\\\[model_providers\\\.acp\\\]" "\$CODEX_TOML"; then\n([\s\S]*?\nPROVIDERBLOCK\n)  fi\n/,
   );
   assert.ok(m, "could not find the [model_providers.acp] writer block in install.sh");
-  return `if [ "$LOCAL_MODE" = false ] && ! grep -q "^\\[model_providers\\.acp\\]" "$CODEX_TOML"; then\n${m[1]}fi\n`;
+  return `if [ "$LOCAL_MODE" = false ] && [ "$CODEX_TOML_OK" = true ] && ! grep -q "^\\[model_providers\\.acp\\]" "$CODEX_TOML"; then\n${m[1]}fi\n`;
 }
 
 function extractProviderTomlBody() {
@@ -65,10 +65,10 @@ test("writing the block twice inserts it once (idempotent)", () => {
     // extracted snippet sees the same starting state real users get.
     writeFileSync(tomlPath, "");
     execFileSync("/bin/sh", ["-c", snippet], {
-      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML: tomlPath },
+      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML_OK: "true", CODEX_TOML: tomlPath },
     });
     execFileSync("/bin/sh", ["-c", snippet], {
-      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML: tomlPath },
+      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML_OK: "true", CODEX_TOML: tomlPath },
     });
     const src = readFileSync(tomlPath, "utf8");
     const occurrences = (src.match(/\[model_providers\.acp\]/g) ?? []).length;
@@ -86,7 +86,7 @@ test("writing the block onto an existing config.toml preserves unrelated content
   try {
     writeFileSync(tomlPath, '[features]\nhooks = true\n\n[mcp_servers.acp]\ncommand = "sh"\n');
     execFileSync("/bin/sh", ["-c", snippet], {
-      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML: tomlPath },
+      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML_OK: "true", CODEX_TOML: tomlPath },
     });
     const src = readFileSync(tomlPath, "utf8");
     assert.match(src, /\[features\]\nhooks = true/, "existing [features] block was disturbed");
@@ -103,7 +103,7 @@ test("--local mode never writes the block", () => {
   const tomlPath = join(dir, "config.toml");
   try {
     execFileSync("/bin/sh", ["-c", snippet], {
-      env: { ...process.env, LOCAL_MODE: "true", CODEX_TOML: tomlPath },
+      env: { ...process.env, LOCAL_MODE: "true", CODEX_TOML_OK: "true", CODEX_TOML: tomlPath },
     });
     let src = "";
     try {
@@ -112,6 +112,21 @@ test("--local mode never writes the block", () => {
       // file never created — also fine, also proves nothing was written.
     }
     assert.doesNotMatch(src, /\[model_providers\.acp\]/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a config.toml the installer could not read is left alone", () => {
+  const snippet = extractProviderBlockSnippet();
+  const dir = mkdtempSync(join(tmpdir(), "acp-codex-toml-"));
+  const tomlPath = join(dir, "config.toml");
+  try {
+    writeFileSync(tomlPath, "[features\n");
+    execFileSync("/bin/sh", ["-c", snippet], {
+      env: { ...process.env, LOCAL_MODE: "false", CODEX_TOML_OK: "false", CODEX_TOML: tomlPath },
+    });
+    assert.equal(readFileSync(tomlPath, "utf8"), "[features\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

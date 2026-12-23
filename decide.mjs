@@ -303,7 +303,7 @@ function rmForceFloor(bin, args) {
 }
 
 // Force-push is not on this floor (decided 2026-09-23): it is an ask
-// on every surface, via FORCE_PUSH_RE in the destructive floor, so the same
+// on every surface, via isForcePush in the destructive floor, so the same
 // push behaves the same locally and on the gateway.
 
 // Shells whose `-c <string>` argument is itself a command line: recurse the
@@ -327,6 +327,42 @@ function innerShellCommand(bin, args) {
   return undefined;
 }
 
+/** Join shell line continuations. The shell deletes a backslash and the
+ *  newline after it, so a word may run on across lines (`--for\⏎ce`); the
+ *  floors then read the command that will run and not its first line. Before
+ *  a CRLF the pair becomes a space. Left alone, as the shell leaves them: single
+ *  quotes, comments, and an escaped backslash before a newline. A single
+ *  quote that never closes is read as a plain character. Callers drop data
+ *  heredoc bodies first. One pass, linear. */
+function joinContinuations(text) {
+  const s = String(text);
+  if (!/\\\r?\n/.test(s)) return s;
+  let out = "";
+  let quote = null;
+  let last = "\n";   // last character kept: a `#` opens a comment only at a word start
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      if (s[i + 1] === "\n") i++;
+      else if (s[i + 1] === "\r" && s[i + 2] === "\n") { out += last = " "; i += 2; }
+      else { out += ch + (s[i + 1] ?? ""); last = ch; i++; }
+      continue;
+    }
+    let end = -1;   // last index of a span copied as it is
+    if (ch === '"') quote = quote ? null : '"';
+    else if (!quote && ch === "'") end = s.indexOf("'", i + 1);
+    else if (!quote && ch === "#" && /[\s;|&(]/.test(last)) {
+      const nl = s.indexOf("\n", i);
+      end = nl < 0 ? s.length - 1 : nl;
+    }
+    if (end < 0) { out += last = ch; continue; }
+    out += s.slice(i, end + 1);
+    last = s[end];
+    i = end;
+  }
+  return out;
+}
+
 /** Token floors, per segment, recursing one level into shell -c / eval. */
 function tokenFloorScan(cmd, depth = 0) {
   if (depth > 3) return null;
@@ -336,7 +372,9 @@ function tokenFloorScan(cmd, depth = 0) {
     if (hit) return hit;
     const inner = innerShellCommand(bin, args);
     if (inner) {
-      const h = tokenFloorScan(inner, depth + 1);
+      // Both readings, so the joined one can only add a deny.
+      const j = joinContinuations(inner);
+      const h = tokenFloorScan(inner, depth + 1) || (j !== inner ? tokenFloorScan(j, depth + 1) : null);
       if (h) return h;
     }
   }
@@ -364,11 +402,14 @@ export function hardlineFloor(toolName, toolInput) {
   // Token floors run per-segment so a catastrophe hidden after `&&`/`;`/`|`
   // (e.g. `echo ok && rm -rf ~`) is still caught, and recurse into
   // `bash -c "…"` / `eval …` so hand-off to another shell can't launder it.
-  const tokenFloor = tokenFloorScan(cmd);
-  if (tokenFloor) return tokenFloor;
-
-  const c = cmd.replace(/\s+/g, " ").trim();
-  for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  // The joined reading is added to the raw one, so it can only add a deny.
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  for (const text of joined === cmd ? [cmd] : [cmd, joined]) {
+    const tokenFloor = tokenFloorScan(text);
+    if (tokenFloor) return tokenFloor;
+    const c = text.replace(/\s+/g, " ").trim();
+    for (const [re, why] of REGEX_RULES) if (re.test(c)) return why;
+  }
   return null;
 }
 
@@ -640,9 +681,56 @@ export function sqlPayloads(cmd) {
   return out.map((x) => x.trim()).filter(Boolean);
 }
 
-// `+main` forces as surely as `+main:main`.
-const FORCE_PUSH_RE = /\bgit\b[^|;&\n]*\bpush\b[^|;&\n]*(?:\s--force(?!-with-lease|-if-includes)\b|\s-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\s\+[^\s:]+(?::|(?=\s|$)))/;
-const PIPE_TO_SHELL_RE = /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+// Every force spelling is held. The lease forms replace what was on the
+// branch just as the plain flag does; a lease only refuses when the remote
+// moved since the last fetch. Git's negated forms start with `--no-` and
+// match no alternative. `+main` forces as surely as `+main:main`.
+const FORCE_FLAG = String.raw`(?:--force\b|-[a-eg-zA-Z]*f[a-zA-Z]*(?=\s|$)|\+[^\s:]+(?::|(?=\s|$)))`;
+const FORCE_FLAG_RE = new RegExp(String.raw`\s${FORCE_FLAG}`);
+const FORCE_FLAG_NEXT_LINE_RE = new RegExp(String.raw`\n${FORCE_FLAG}`, "y");
+
+/** `git … push … <force flag>` inside one run between `| ; &` and newlines.
+ *  The first `git` and the first `push` after it leave the most text for the
+ *  flag, so one probe per run decides it and the scan stays linear. A flag
+ *  that opens the next line counts too, as it always has. */
+function isForcePush(masked) {
+  let end = -1;
+  for (const run of masked.split(/[|;&\n]/)) {
+    end += run.length + 1;   // index of the separator that closed this run
+    const g = /\bgit\b/.exec(run);
+    if (!g) continue;
+    const push = /\bpush\b/g;
+    push.lastIndex = g.index + 3;
+    const p = push.exec(run);
+    if (!p) continue;
+    if (FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
+    FORCE_FLAG_NEXT_LINE_RE.lastIndex = end;
+    if (FORCE_FLAG_NEXT_LINE_RE.test(masked)) return true;
+  }
+  return false;
+}
+
+const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
+const SHELL_AFTER_PIPE_RE = /^(?:sudo\s+(?:-\S+\s+)*)?(?:\S*\/)?(?!ssh\b)[a-z]{0,3}sh\b/;
+const SHELL_AFTER_PIPE_WINDOW = 512;
+
+/** `curl|wget …` in the run that ends at a `|`, and a shell right after it.
+ *  Each run is read once, then the text after its pipe: any whitespace, and
+ *  a bounded window from the first word, so the scan stays linear on a long
+ *  line. Accepted limit: a shell behind more than 512 characters of `sudo`
+ *  flags or path is not seen. */
+function pipesToShell(masked) {
+  let start = 0;
+  for (const m of masked.matchAll(/[|;&\n]/g)) {
+    if (m[0] === "|" && DOWNLOADER_RE.test(masked.slice(start, m.index))) {
+      let word = m.index + 1;
+      while (word < masked.length && /\s/.test(masked[word])) word++;
+      if (SHELL_AFTER_PIPE_RE.test(masked.slice(word, word + SHELL_AFTER_PIPE_WINDOW))) return true;
+    }
+    start = m.index + 1;
+  }
+  return false;
+}
 const SHELL_OF_DOWNLOAD_RE = /\b(?!ssh\b)[a-z]{0,3}sh\s+(?:-[a-zA-Z]+\s+)*(?:-c\s+["']?\$\(\s*(?:curl|wget)\b|<\s*<?\s*\(\s*(?:curl|wget)\b)/;
 const TMP_PATH_RE = /^(?:\/tmp|\/private\/tmp|\/var\/folders|\/var\/tmp|\$\{?TMPDIR\}?)(?:\/|$)/;
 
@@ -678,23 +766,26 @@ export function destructiveFloor(toolName, toolInput, context) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  for (const p of sqlPayloads(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  for (const p of readings.flatMap(sqlPayloads)) {
     const k = sqlStatementKind(p);
     if (k) return `destructive SQL (${k}): ${p.replace(/\s+/g, " ").slice(0, 120)}`;
   }
   // The command, plus every string it hands to another shell (`bash -c …`,
-  // `eval …`), each scanned on its own.
+  // `eval …`), each scanned on its own, as written and with continued lines
+  // joined, so the join can only add an ask.
   const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
     if (inner) texts.push(inner);
   }
-  for (const t of texts) {
+  for (const t of new Set(texts.flatMap((x) => [x, joinContinuations(stripDataHeredocs(x))]))) {
     const stripped = stripDataHeredocs(t);
     const masked = maskQuotedProse(stripped);
-    if (FORCE_PUSH_RE.test(masked)) return "force-pushes over shared git history";
-    if (PIPE_TO_SHELL_RE.test(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
+    if (isForcePush(masked)) return "force-pushes over shared git history";
+    if (pipesToShell(masked) || SHELL_OF_DOWNLOAD_RE.test(t)) return "pipes a remote download into a shell";
     const rm = recursiveDeleteOutsideCwd(stripped, context && context.cwd);
     if (rm) return rm;
   }
@@ -754,7 +845,19 @@ const UNINSTALL_SCRIPT_RE = new RegExp(
 );
 // … or executed directly (`~/.acp/uninstall.sh`).
 const UNINSTALL_SCRIPT_DIRECT_RE = /(?:^|[;&|]\s*|\$\(\s*)['"]?\S*[/\\]\.acp[/\\]uninstall\.(?:sh|ps1)\b/im;
-const UNINSTALL_FETCH_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b[^\n]*?agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/i;
+const UNINSTALL_FETCHER_RE = /\b(?:curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b/i;
+const UNINSTALL_URL_RE = /agenticcontrolplane\.com\/uninstall\.(?:sh|ps1)\b/gi;
+/** A download command, then the uninstaller's address, on one line. The first
+ *  command and the last address decide it, so a long line is read once. */
+function fetchesUninstaller(text) {
+  for (const line of text.split("\n")) {
+    let url = -1;
+    for (const m of line.matchAll(UNINSTALL_URL_RE)) url = m.index;
+    const cmd = url < 0 ? null : UNINSTALL_FETCHER_RE.exec(line);
+    if (cmd && cmd.index + cmd[0].length <= url) return true;
+  }
+  return false;
+}
 // `find ~/.acp -delete` / `find ~ -name .acp -exec rm -rf {} +`.
 const FIND_DELETE_RE = /\bfind\b[^\n;|&]*?[\s'"/\\]\.acp(?![\w.-])[^\n;|&]*?\s(?:-delete\b|-exec\s+(?:\S*[/\\])?(?:rm|rmdir|unlink)\b)/i;
 // Inline scripts are quoted spans with whitespace (blanked by the prose
@@ -838,11 +941,13 @@ export function uninstallFloor(toolName, toolInput) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
-  const texts = [cmd];
-  for (const seg of splitSegments(cmd)) {
+  const joined = joinContinuations(stripDataHeredocs(cmd));
+  const readings = joined === cmd ? [cmd] : [cmd, joined];
+  const texts = [...readings];
+  for (const seg of readings.flatMap(splitSegments)) {
     const { bin, args } = parseCommand(seg);
     const inner = innerShellCommand(bin, args);
-    if (inner) texts.push(inner);
+    if (inner) texts.push(inner, joinContinuations(inner));
   }
   let m;
   PWSH_COMMAND_RE.lastIndex = 0;
@@ -854,7 +959,7 @@ export function uninstallFloor(toolName, toolInput) {
     if (UNINSTALL_CMD_RE.test(masked) || UNINSTALL_SCRIPT_RE.test(masked) || UNINSTALL_SCRIPT_DIRECT_RE.test(masked)) {
       return "runs the ACP uninstaller";
     }
-    if (UNINSTALL_FETCH_RE.test(masked)) return "fetches the ACP uninstaller";
+    if (fetchesUninstaller(masked)) return "fetches the ACP uninstaller";
     if (PLUGIN_DISABLE_RE.test(masked)) return "disables the ACP plugin";
     if (FIND_DELETE_RE.test(masked) || recursiveDeleteOfAcp(masked)) {
       return `removes the ACP directory (${pwsh ? "PowerShell" : "shell"})`;
