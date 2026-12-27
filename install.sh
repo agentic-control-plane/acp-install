@@ -263,6 +263,93 @@ _ACP_NOTES=""
 _acp_auth_cfg() {  # $1 = key
   printf 'header = "Authorization: Bearer %s"\n' "$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9_-')"
 }
+# The first question: at the end of an install a person is watching, ask once
+# about deleting a test file, so they see what being asked looks like. The
+# question is shown only if ACP answers that it would hold that command for
+# this workspace. Nothing in here changes how the install ends.
+_acp_would_ask() {  # $1 = key; succeeds only on "needs a person"
+  command -v curl >/dev/null 2>&1 || return 1
+  # "installer": this is not counted as the person's own activity.
+  _acp_auth_cfg "$1" \
+    | curl -s -m 5 -K - -X POST "$API_BASE/mcp" \
+        -H "Content-Type: application/json" -H "X-GS-Client: installer" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"acp_check","arguments":{"tool_name":"Bash","tool_input":"{\"command\":\"rm ~/acp-test-file.txt\"}","agent_tier":"interactive"}}}' 2>/dev/null \
+    | node -e '
+        let raw = ""; process.stdin.on("data", (d) => raw += d);
+        process.stdin.on("end", () => {
+          let ok = false;
+          try {
+            const result = JSON.parse(raw).result;
+            const v = JSON.parse(result.content[0].text);
+            ok = !result.isError && v.decision === "deny"
+              && String(v.reason).includes("requires human approval before this call can run");
+          } catch (e) {}
+          process.exit(ok ? 0 : 1);
+        });' >/dev/null 2>&1
+}
+# Removes the test file only while it is still the plain file written here.
+_acp_remove_test_file() {  # $1 = path, $2 = the line written into it
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(head -n 1 "$1" 2>/dev/null)" = "$2" ] && rm -f -- "$1" 2>/dev/null
+}
+_acp_first_question() {  # $1 = key
+  local file="$HOME/acp-test-file.txt" answer="" stopped=false
+  local line="ACP made this file to show you what a question looks like. It is safe to delete."
+  [ "$ACP_RAN_BY" = person ] && [ "$ACP_NONBLOCK" != true ] && [ "$_ACP_UNATTENDED" != true ] || return 0
+  [ -z "${CI:-}" ] || return 0
+  [ -z "$_ACP_KEY_ENV" ] && [ "$LOCAL_MODE" = false ] && [ "$UPDATE_MODE" = false ] || return 0
+  ( : </dev/tty ) 2>/dev/null || return 0
+  # Never touch a file this run did not make.
+  if [ -e "$file" ] || [ -L "$file" ]; then return 0; fi
+  # Ctrl-C from here on ends the question, not the install. A closed terminal
+  # or a kill ends the run, and takes the test file with it.
+  trap 'stopped=true' INT
+  trap '_acp_remove_test_file "$file" "$line" || true; exit 129' HUP
+  trap '_acp_remove_test_file "$file" "$line" || true; exit 143' TERM
+  if _acp_would_ask "$1" && ( set -C; printf '%s\n' "$line" > "$file" ) 2>/dev/null; then
+    # Drop anything typed earlier in the install, so it is not the answer.
+    perl -MPOSIX -e 'POSIX::tcflush(0, POSIX::TCIFLUSH)' </dev/tty >/dev/null 2>&1 || true
+    echo ""
+    echo "  Here is what a question looks like. This is a test, on a file ACP just made."
+    echo ""
+    echo "    Your agent wants to run:  rm ~/acp-test-file.txt"
+    echo "    ACP asks first:           deleted files don't come back"
+    echo ""
+    printf '    Let it run? (y/n) '
+    # Read in a subshell: Ctrl-C ends it on every bash, 3.2 included.
+    answer="$(read -r -t 30 a </dev/tty && printf 'got:%s' "$a")" || answer=""
+    case "$answer" in got:*) ;; *) echo "" ;; esac
+    echo ""
+    if [ "$stopped" = true ]; then answer=""; fi
+    case "$answer" in
+      got:[yY]|got:[yY][eE][sS])
+        if _acp_remove_test_file "$file" "$line"; then
+          echo "  It ran. That is the whole loop: the agent waits, you answer, it carries on."
+        else
+          echo "  The test file changed while you were answering, so it was left alone."
+        fi
+        ;;
+      got:[nN]|got:[nN][oO])
+        echo "  Blocked. The file is still there: ~/acp-test-file.txt"
+        ;;
+      *)
+        local why="No answer" after="The test file is removed."
+        if [ -n "$answer" ]; then why="That was not y or n"; fi
+        _acp_remove_test_file "$file" "$line" || after="The test file was left at ~/acp-test-file.txt"
+        echo "  $why, so nothing ran. $after"
+        ;;
+    esac
+    # Claude Code is the one agent checked to ask in its own terminal.
+    if [ "$stopped" = false ] && [ "$HAS_CLAUDE" = true ] && ! _acp_is_left "Claude Code"; then
+      echo ""
+      echo "  See it in Claude Code: ask it to make a test file and delete it."
+      echo "  ${C_DIM}Sessions with permission prompts switched off don't ask about this.${C_RESET}"
+    fi
+    echo ""
+  fi
+  trap - INT HUP TERM
+  return 0
+}
+_ACP_ASK=false
 _acp_note() {  # $1 = key, $2 = value
   local k v kv out="" IFS=';'
   k="$(printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9_')"
@@ -6280,6 +6367,7 @@ if [ "$KEY_SEEN" = true ]; then
       # the terminal — the governed run this install just created, by its key
       # (runKey == session_id), not a generic dashboard page.
       echo "  ${C_DIM}Your first governed run:${C_RESET} $DASHBOARD_BASE/sessions/$BEACON_SESSION"
+      _ACP_ASK=true   # asked at the very end, after the completed report
     else
       echo "  ${C_RED}!${C_RESET}  install.verify · key valid, but the first governed call through $CONFIG_DIR/govern.mjs failed — run any tool in your agent to check the hook"
     fi
@@ -6458,6 +6546,11 @@ if [ "$_ACP_KEY_LATE_REJECT" = true ]; then
 fi
 ACP_STEP="done"
 [ "$UPDATE_MODE" = false ] && _acp_report completed 0 >/dev/null
+# The install is finished: closing the terminal from here on is not a failed
+# install, even when no report was sent.
+_ACP_REPORTED=true
+# Last, so that nothing is left to do or print if the question is cut short.
+if [ "$_ACP_ASK" = true ]; then _acp_first_question "$ACP_KEY" || true; fi
 # ACP_INSTALL_KEY runs end on a status line. connected also covers a last
 # check that could not reach ACP (said above); a key rejected at the last
 # check ended above.
