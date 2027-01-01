@@ -19,11 +19,14 @@ jobs:
   compare-with-live:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    outputs:
+      verified_version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Compare the published tarball with the live checksums
+        id: verify
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
@@ -76,7 +79,9 @@ jobs:
              && curl -fsS -o /dev/null "https://agenticcontrolplane.com/install.ps1.sha256"; then
             echo "::warning::the site serves install.ps1 but the published package does not bundle it yet."
           fi
-          exit "$fail"
+          if [ "$fail" != 0 ]; then exit 1; fi
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
 
   terminal-upgrade:
     needs: compare-with-live
@@ -92,4 +97,6 @@ jobs:
       - name: Confirm the watchdog catches hidden reads
         run: python3 scripts/test-terminal-upgrade.py
       - name: Public npx upgrade with terminal input open and nobody answering
+        env:
+          VERIFIED_VERSION: ${{ needs.compare-with-live.outputs.verified_version }}
         run: python3 scripts/terminal-upgrade.py

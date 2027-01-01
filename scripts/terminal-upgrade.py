@@ -3,39 +3,72 @@
 Uses an isolated HOME and a synthetic Hermes CLI whose enable command asks
 for an optional privilege. The harness canary separately installs real Hermes.
 """
+import errno
 import os
 import pathlib
 import pty
+import re
+import select
+import time
 import shutil
 import signal
-import subprocess
 import tempfile
 
 
 def terminal(argv, home, env, seconds):
-    master, slave = pty.openpty()
+    # forkpty gives the installer /dev/tty as well as terminal stdin/out/err.
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(home)
+            os.execvpe(argv[0], argv, env)
+        finally:
+            os._exit(127)
+    deadline = time.monotonic() + seconds
+    output = bytearray()
+    reaped = False
     try:
-        # Keep the master open: a hidden read must block, not receive EOF.
-        with subprocess.Popen(argv, cwd=home, env=env, stdin=slave,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              start_new_session=True, text=True) as proc:
+        while time.monotonic() < deadline:
+            if not select.select([master], [], [], 0.1)[0]:
+                continue
             try:
-                output, _ = proc.communicate(timeout=seconds)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
-                raise RuntimeError(f'Update exceeded {seconds}s with no keyboard input') from None
-            if proc.returncode:
-                raise RuntimeError(f'Update failed with exit {proc.returncode}')
-            return output
+                data = os.read(master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                data = b''
+            if data:
+                output.extend(data)
+                del output[:-262144]
+                continue
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                reaped = True
+                code = os.waitstatus_to_exitcode(status)
+                if code:
+                    raise RuntimeError(f'Update failed with exit {code}')
+                return output.decode(errors='replace')
+            time.sleep(0.01)
+        raise RuntimeError(f'Update exceeded {seconds}s with no keyboard input')
     finally:
-        os.close(slave)
-        os.close(master)
+        try:
+            if not reaped:
+                # Closing the PTY first may deliver SIGHUP before cleanup.
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+        finally:
+            os.close(master)
 
 
 def check():
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_OS') != 'Linux':
         raise SystemExit('Only run on an isolated Linux Actions runner')
+    version = os.environ.get('VERIFIED_VERSION', '')
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+        raise SystemExit('Expected the verified public version')
     with tempfile.TemporaryDirectory() as root:
         home = pathlib.Path(root)
         tools = home / 'bin'
@@ -62,7 +95,7 @@ exit 0'''
         env = {'PATH': f'{tools}:/usr/bin:/bin', 'HOME': root, 'ACP_NO_REPORT': '1',
                'npm_config_ignore_scripts': 'true', 'npm_config_prefer_online': 'true',
                'npm_config_fetch_retries': '1', 'npm_config_fetch_timeout': '15000'}
-        out = terminal(['npx', '-y', '@agenticcontrolplane/install@latest', '--update'], home, env, 90)
+        out = terminal(['npx', '-y', f'@agenticcontrolplane/install@{version}', '--update'], home, env, 90)
         if not (home / 'enabled').is_file() or 'Hermes governed' not in out:
             raise RuntimeError('Update skipped Hermes or failed to enable it')
         if key.read_bytes() != initial or not (home / '.acp/govern.mjs').is_file():
