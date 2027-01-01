@@ -455,9 +455,9 @@ fi
 # release (or `acp-update`, which re-runs this installer), not on every push.
 ACP_PIN_OPENCLAW="0.3.1"
 ACP_PIN_GOVERN_REPO="claude-code-acp-plugin"
-# Plugin 0.36.16: pinned shared governance hook.
-ACP_PIN_GOVERN_REF="ff3cd02e8ac6b4eda2733bc4f49c6e0cdc11ddf2"
-ACP_PIN_GOVERN_SHA="56f22cc25042f46e13066e2d5cfe1d884912618a6f16f3cc6eb545f654e1e760"
+# Plugin 0.36.17: pinned shared governance hook.
+ACP_PIN_GOVERN_REF="ae77e56f0deff5de31a82c70fc55602e1fdaf123"
+ACP_PIN_GOVERN_SHA="07ddbeb7855605f9421e377aebeef0825f160d95b7878ce435490e66b410e8bd"
 # pi plugin 0.1.5 (main c789170): a rejected key is named, approval prompts time out, output redaction applies.
 ACP_PIN_PI_REF="c78917001565ec4b4810249e1c75342be6093545"
 ACP_PIN_PI_INDEX_SHA="fc38345fd053eb0d96d39df396dd18711ae1b48e5d7c958e6d690557b9cdc291"
@@ -2204,6 +2204,7 @@ import { join, isAbsolute } from "path";
 import { createHash } from "crypto";
 import { pathToFileURL, fileURLToPath } from "url";
 import { spawn } from "child_process";
+import { rmdirSync } from 'node:fs';
 import { stripVTControlCharacters } from "node:util";
 
 // Data-plane base. Vendor egress proxying (e.g. GH_HOST → /api/v3) must
@@ -2750,7 +2751,7 @@ const ACP_GOVERN = ACP_DEV_BASE ?? resolveAcpBase(
 // hook is also installed standalone (~/.acp/govern.mjs) with no plugin.json
 // beside it. Agreement with plugin.json / marketplace.json is enforced by
 // scripts/validate-manifest.mjs and test/plugin-version.test.mjs.
-const PLUGIN_VERSION = "0.36.16";
+const PLUGIN_VERSION = "0.36.17";
 
 // Self-check (`govern.mjs --self-check`): does THIS copy of the hook, with
 // the decide.mjs beside it, load and give the expected verdicts? Each fixed
@@ -2774,7 +2775,7 @@ const SELF_CHECK_CALLS = [
 ];
 
 // One call through a fresh hook process: null when the verdict is the
-// expected one, else what came back instead. The ledger row must agree with
+// expected one, else what came back instead. The audit or ledger row must agree with
 // stdout: an allow can be silent, and so is a hook that judged nothing.
 function selfCheckCall(call, { env: modeEnv, allowSource }, home) {
   return new Promise((resolve) => {
@@ -2792,7 +2793,8 @@ function selfCheckCall(call, { env: modeEnv, allowSource }, home) {
       if (status !== 0) return resolve(`hook ended with ${signal ?? `exit ${status}`}`);
       try {
         const verdict = stdout.trim() ? JSON.parse(stdout).hookSpecificOutput?.permissionDecision ?? "allow" : "allow";
-        const row = JSON.parse(readFileSync(join(home, ".acp", "ledger.jsonl"), "utf8"));
+        const file = modeEnv.ACP_LOCAL === "1" ? "audit.jsonl" : "ledger.jsonl";
+        const row = JSON.parse(readFileSync(join(home, ".acp", file), "utf8"));
         const source = call.source ?? allowSource;
         const ok = verdict === call.decision && row.decision === call.decision && row.source === source;
         resolve(ok ? null : `expected ${call.decision} (${source}), got ${verdict} (${row.source})`);
@@ -3599,18 +3601,9 @@ const LOCAL =
 /* ------------------------------------------------------------------ */
 //
 // Three states where the gateway does not see a call: no key (the on-ramp),
-// key but unreachable (an outage), and LOCAL policy mode. In every one of
-// them the two floors still run — hardline denies, destructive asks — and
-// the call is recorded to a local append-only ledger. Nothing leaves the
-// machine without a key. On the first governed call after a gap, or at
-// SessionStart with a key, the ledger is flushed once to the gateway in a
-// detached child (never on the hook's critical path) so the console shows
-// history from the first call, not from the connect click.
-//
-// Why: local never phoned home, so ACP could not tell whether an install
-// had zero calls or a thousand; and the no-key path allowed everything with
-// a warning and never ran a floor. The ledger is the instrument; the floors
-// are the minimum a hook must do when it cannot ask anyone.
+// key but unreachable (an outage), and LOCAL policy mode. Only calls from
+// the connected-mode path can queue for a later upload. Explicit LOCAL
+// policy calls stay in audit.jsonl, including after connection.
 
 const LEDGER = join(ACP_DIR, "ledger.jsonl");
 const LEDGER_MAX_BYTES = 5 * 1024 * 1024;
@@ -3637,9 +3630,44 @@ async function loadEngine() {
 }
 const ENGINE = await loadEngine();
 
-/** Append one row for a call the gateway did not see. Bounded: past the
- *  size cap the oldest half is dropped. Never throws, never blocks. */
+// Serialize only filesystem mutations, never a network request. Publish an
+// already populated directory: rename cannot replace another nonempty lock.
+// Cleanup removes only the exact owner marker; never recursively delete a lock.
+function withQueueLock(action) {
+  const lock = join(ACP_DIR, 'ledger.write-lock');
+  const tmp = mkdtempSync(join(ACP_DIR, '.ledger-writer-'));
+  const owner = `${process.pid}-${tmp.slice(-6)}`;
+  const release = name => {
+    try { unlinkSync(join(lock, name)); } catch { return; }
+    try { rmdirSync(lock); } catch { /* a new writer owns it */ }
+  };
+  let acquired = false;
+  try {
+    writeFileSync(join(tmp, owner), '', {flag: 'wx'});
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let retry = 0; retry < 100; retry++) {
+      try { renameSync(tmp, lock); acquired = true; break; }
+      catch (err) {
+        if (!['ENOTEMPTY','EEXIST','EACCES','EPERM','ENOTDIR'].includes(err.code)) throw err;
+        // A populated lock may belong to a suspended process or a different
+        // PID namespace. Never evict another owner on PID or age evidence.
+        const current = lstatSync(lock, {throwIfNoEntry:false});
+        if (current && !current.isDirectory()) throw Error('ledger busy');
+        try { rmdirSync(lock); } catch { /* only an empty lock is reclaimable */ }
+        Atomics.wait(wait, 0, 0, 5);
+      }
+    }
+    if (!acquired) throw Error('ledger busy');
+    return action();
+  } finally {
+    if (acquired) release(owner);
+    else rmSync(tmp, {recursive:true, force:true});
+  }
+}
+
+/** Append one offline row. Bounded: past the size cap drop the oldest half. */
 function ledgerRecord(input, d) {
+  if (!ledgerReady) return;
   try {
     const ev = typeof input?.hook_event_name === "string" ? input.hook_event_name : "PreToolUse";
     if (ev !== "PreToolUse") return;
@@ -3655,18 +3683,86 @@ function ledgerRecord(input, d) {
       input_preview: preview,
     };
     mkdirSync(ACP_DIR, { recursive: true });
-    try {
-      if (statSync(LEDGER).size > LEDGER_MAX_BYTES) {
+    withQueueLock(() => {
+      const stat = lstatSync(LEDGER, {throwIfNoEntry: false});
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) throw Error('unsafe ledger');
+      if (stat?.size > LEDGER_MAX_BYTES) {
         const lines = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
         writeFileSync(LEDGER, `${lines.slice(Math.floor(lines.length / 2)).join("\n")}\n`);
       }
-    } catch { /* no ledger yet */ }
-    appendFileSync(LEDGER, `${JSON.stringify(row)}\n`);
-  } catch { /* the ledger is best-effort — never block a call on it */ }
+      appendFileSync(LEDGER, `${JSON.stringify(row)}\n`, {mode: 0o600});
+    });
+  } catch (err) {
+    process.stderr.write('[ACP] Call not queued. Check ~/.acp/ledger.write-lock and ledger.jsonl.\n');
+  }
 }
 
+// Older hooks also queued local-policy history. Do not transmit those rows,
+// even on the first connection after upgrading. Keep their original bytes.
+function queuedRows(lines) {
+  const rows = [];
+  for (const [index, line] of lines.entries()) {
+    try {
+      const row = JSON.parse(line);
+      if (["no-key", "unreachable", "key-rejected"].includes(row?.mode)) rows.push({ index, row });
+    } catch { /* torn or unknown records are never sent */ }
+  }
+  return rows;
+}
+
+// An older hook sharing this HOME would flush the whole queue. Before any
+// new work, archive private rows first. The original queue stays in place
+// until both writes finish; a process interruption can never orphan it.
+let queueWarning = null;
+function isolateLocalHistory() {
+  try {
+    // Validate even when no ledger exists: the next append also needs this lock.
+    const lock = lstatSync(join(ACP_DIR, 'ledger.write-lock'), { throwIfNoEntry: false });
+    if (lock && !lock.isDirectory()) throw Error('ledger busy');
+    if (lock) withQueueLock(() => {});
+    const stat = lstatSync(LEDGER, {throwIfNoEntry:false});
+    if (!stat) return true;
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
+    if (!stat.size) return true;
+    // Avoid serializing readers of an eligible-only queue. Re-read inside
+    // the lock only when migration is necessary. Flush filters independently.
+    const lines = readFileSync(LEDGER, 'utf8').split('\n').filter(Boolean);
+    if (queuedRows(lines).length === lines.length) return true;
+    return withQueueLock(migrateQueue);
+  } catch (err) {
+    queueWarning = err.message === 'ledger busy'
+      ? '[ACP] Upload queue busy: check ~/.acp/ledger.write-lock. Do not remove a live writer lock.'
+      : '[ACP] Local history migration incomplete: upload queue disabled. Check ~/.acp/ledger.jsonl before using an older hook.';
+    process.stderr.write(queueWarning + '\n');
+    return false;
+  }
+}
+function migrateQueue() {
+    const stat = lstatSync(LEDGER, { throwIfNoEntry: false });
+    if (!stat) return true;
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('unsafe ledger');
+    if (!stat.size) return true;
+    const original = readFileSync(LEDGER, 'utf8');
+    const lines = original.split('\n').filter(Boolean);
+    const eligible = new Set(queuedRows(lines).map(entry => entry.index));
+    if (eligible.size === lines.length) return true;
+    const dir = mkdtempSync(join(ACP_DIR, 'private-history-'));
+    const archive = join(dir, 'local.jsonl');
+    const replacement = join(dir, 'queue.tmp');
+    const privateLines = lines.filter((_, i) => !eligible.has(i));
+    const pending = [...eligible].map(i => lines[i]);
+    writeFileSync(archive, privateLines.join('\n') + '\n', { mode: 0o600, flag: 'wx' });
+    writeFileSync(replacement, pending.length ? pending.join('\n') + '\n' : '', { mode: 0o600, flag: 'wx' });
+    const now = lstatSync(LEDGER);
+    if (stat.ino !== now.ino || stat.dev !== now.dev || !now.isFile() || now.nlink !== 1 || readFileSync(LEDGER, 'utf8') !== original) throw Error('ledger changed');
+    renameSync(replacement, LEDGER);
+    return true;
+}
+const ledgerReady = isolateLocalHistory();
+
 function ledgerCount() {
-  try { return readFileSync(LEDGER, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  if (!ledgerReady) return 0;
+  try { return queuedRows(readFileSync(LEDGER, "utf8").split("\n")).length; } catch { return 0; }
 }
 
 /** Floors for a call the gateway cannot judge. Emits the decision and
@@ -3743,17 +3839,16 @@ function applyOfflineFloors(input, mode) {
  *  Runs in a detached child (`govern.mjs --flush`), never in the hook. A
  *  failed batch sets a backoff so an outage does not retry on every call. */
 async function flushLedger() {
-  if (!token) return;
+  if (!token || !ledgerReady) return;
   let lines;
   try { lines = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean); } catch { return; }
   if (!lines.length) return;
   const backoffPath = join(ACP_DIR, "ledger.flush-backoff");
   try { if (Number(readFileSync(backoffPath, "utf8")) > Date.now()) return; } catch { /* no backoff */ }
-  const rows = [];
-  for (const l of lines) { try { rows.push(JSON.parse(l)); } catch { /* skip a torn line */ } }
+  const rows = queuedRows(lines);
   let sent = 0;
   for (let i = 0; i < rows.length; i += LEDGER_FLUSH_BATCH) {
-    const batch = rows.slice(i, i + LEDGER_FLUSH_BATCH);
+    const batch = rows.slice(i, i + LEDGER_FLUSH_BATCH).map(entry => entry.row);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
@@ -3774,23 +3869,36 @@ async function flushLedger() {
     }
   }
   if (sent > 0) {
-    // Rows appended while flushing are kept: re-read and drop only what
-    // was accepted, from the front.
+    // Prune only acknowledged entries at their original positions. An older
+    // local row may precede or separate them. If rotated, prefer a retry.
     try {
-      const now = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
-      const rest = now.slice(sent);
-      writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
-    } catch { /* best-effort */ }
+      withQueueLock(() => {
+        const stat = lstatSync(LEDGER);
+        if (!stat.isFile() || stat.nlink !== 1) return;
+        const now = readFileSync(LEDGER, "utf8").split("\n").filter(Boolean);
+        const accepted = new Set(rows.slice(0, sent).map(entry => entry.index));
+        const rest = now.filter((line, index) => !accepted.has(index) || lines[index] !== line);
+        writeFileSync(LEDGER, rest.length ? `${rest.join("\n")}\n` : "");
+      });
+    } catch {
+      // The lock could become busy during the request. Retain the rows;
+      // a persistent lock will be reported on the next foreground call.
+      process.stderr.write('[ACP] Unable to prune uploaded records. Check ~/.acp/ledger.write-lock.\n');
+      return;
+    }
     try { unlinkSync(backoffPath); } catch { /* absent is fine */ }
   }
 }
 
 /** Spawn the flush when there is something to send, at most once a minute. */
 function maybeSpawnFlush() {
-  if (!token) return;
+  if (!token || !ledgerReady) return;
   try { if (!(statSync(LEDGER).size > 0)) return; } catch { return; }
   const lock = join(ACP_DIR, "ledger.flush-lock");
   try { if (Date.now() - statSync(lock).mtimeMs < LEDGER_FLUSH_LOCK_MS) return; } catch { /* no lock */ }
+  // A legacy ledger may contain only private local history. Do not take
+  // the lock or start a child until there is an eligible upload.
+  if (!ledgerCount()) return;
   try { writeFileSync(lock, String(process.pid)); } catch { /* best-effort */ }
   try {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "--flush"], { detached: true, stdio: "ignore", env: process.env });
@@ -3977,8 +4085,18 @@ if (LOCAL && EARLY_HOOK_EVENT !== "UserPromptExpansion") {
 async function runLocal(input) {
   const audit = (obj) => {
     try {
-      appendFileSync(join(ACP_DIR, "audit.jsonl"), JSON.stringify(obj) + "\n");
-    } catch { /* audit is best-effort — never block the call on it */ }
+      mkdirSync(ACP_DIR, { recursive: true, mode: 0o700 });
+      const path = join(ACP_DIR, 'audit.jsonl');
+      const safe = s => s.isFile() && s.nlink === 1;
+      const prev = lstatSync(path, {throwIfNoEntry: false});
+      if (prev && !safe(prev)) throw Error('unsafe audit file');
+      const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0), 0o600);
+      try {
+        const opened = fstatSync(fd), now = lstatSync(path);
+        if (!safe(opened) || !safe(now) || opened.dev !== now.dev || opened.ino !== now.ino) throw Error('unsafe audit file');
+        writeSync(fd, JSON.stringify(obj) + '\n');
+      } finally { closeSync(fd); }
+    } catch { process.stderr.write('[ACP] Cannot safely write local audit.jsonl; this decision was not logged.\n'); }
   };
   const ev = typeof input.hook_event_name === "string" ? input.hook_event_name : "PreToolUse";
   if (ev === "PostToolUse") {
@@ -4011,9 +4129,7 @@ async function runLocal(input) {
   const { decide } = ENGINE;
   const ctx = await readContext(input);
   const d = decide(input.tool_name, input.tool_input, policy, { ...(ctx || {}), harness: HARNESS, cwd: input.cwd });
-  // The ledger mirrors audit.jsonl for local-policy calls so a later connect
-  // uploads them too (mode tells the console which rules decided).
-  ledgerRecord(input, { decision: d.decision, source: d.source, reason: d.reason, classified: d.classified, mode: "local-policy" });
+  // Do not copy local-only activity to the background upload queue.
   audit({ ts: new Date().toISOString(), event: "pre", client: ACP_CLIENT, tool: input.tool_name,
           classified: d.classified, decision: d.decision, source: d.source, reason: d.reason,
           // Context guard ledger: what a whole-file read would have put in
@@ -5458,7 +5574,7 @@ async function handleSessionStart() {
     // Human channel, in order: ledger flush, #1351 catch_up, the stale-hook
     // line, the human-worded upgrade line (at most once per 24h), then the daily offer. One JSON
     // object however many apply (#51).
-    const systemMessage = [flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
+    const systemMessage = [queueWarning, flushNotice, claimUpdateNotice(), catchUp, staleHuman, upgradeOnce, offer].filter(Boolean).join("\n");
     if (context || systemMessage) {
       process.stdout.write(JSON.stringify({
         ...(context ? { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } : {}),

@@ -14,6 +14,10 @@ permissions:
   id-token: write
 jobs:
   publish:
+    # Serialize all tags, including the latest-version check and npm publish.
+    concurrency:
+      group: acp-install-npm-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # A protected environment: the job waits for a required reviewer's approval.
     # Name the same environment in the npm trusted-publisher settings.
@@ -69,17 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           latest=$(npm view @agenticcontrolplane/install dist-tags.latest --prefer-online)
-          node --input-type=module - "$latest" <<'JS'
-          import { readFileSync } from 'node:fs';
-          const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
-          const latest = process.argv[2];
-          const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-          if (!stable.test(version) || !stable.test(latest)) throw Error('Expected stable npm versions');
-          const current = latest.split('.').map(BigInt);
-          const next = version.split('.').map(BigInt);
-          const i = next.findIndex((n, i) => n !== current[i]);
-          if (i < 0 || next[i] < current[i]) throw Error(`${version} must be newer than latest (${latest})`);
-          JS
+          node ../../scripts/check-npm-version.mjs "$latest"
       - name: publish
         working-directory: packages/install
         run: npm publish --provenance --access public
