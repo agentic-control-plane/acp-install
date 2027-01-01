@@ -11,6 +11,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { stubEnv } from "./fixtures/stub-gateway.mjs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -47,7 +48,7 @@ function runHook(payload, extraEnv = {}) {
   writeFileSync(hook, extractGovern());
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [hook], {
-      env: { ...process.env, HOME: home, ACP_BEARER_TOKEN: "test-token", ACP_API_BASE: base, ACP_LOCAL: "", ...extraEnv },
+      env: stubEnv(home, base, extraEnv),
     });
     let stdout = "";
     let stderr = "";

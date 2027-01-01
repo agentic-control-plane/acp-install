@@ -56,6 +56,30 @@ jobs:
             fi
             echo "$f matches the live checksum ($have)"
           done
+      - uses: actions/checkout@v4
+        with:
+          repository: agentic-control-plane/claude-code-acp-plugin
+          ref: main
+          path: upstream-plugin
+          persist-credentials: false
+      - name: Reject a stale release even if the mirror and website agree
+        run: node scripts/check-hook-release.mjs upstream-plugin
+      - name: Prevent a delayed approval from rolling back latest
+        working-directory: packages/install
+        run: |
+          set -euo pipefail
+          latest=$(npm view @agenticcontrolplane/install dist-tags.latest --prefer-online)
+          node --input-type=module - "$latest" <<'JS'
+          import { readFileSync } from 'node:fs';
+          const { version } = JSON.parse(readFileSync('package.json', 'utf8'));
+          const latest = process.argv[2];
+          const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          if (!stable.test(version) || !stable.test(latest)) throw Error('Expected stable npm versions');
+          const current = latest.split('.').map(BigInt);
+          const next = version.split('.').map(BigInt);
+          const i = next.findIndex((n, i) => n !== current[i]);
+          if (i < 0 || next[i] < current[i]) throw Error(`${version} must be newer than latest (${latest})`);
+          JS
       - name: publish
         working-directory: packages/install
         run: npm publish --provenance --access public

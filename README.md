@@ -24,13 +24,13 @@ Re-run without `--local` any time to connect.
 Run this instead. It needs Node.js 18 or newer, and macOS or Linux:
 
 ```bash
-npx -y @agenticcontrolplane/install --agent
+npx -y @agenticcontrolplane/install@latest --agent
 ```
 
 It does not wait for the browser approval. It prints a link and a short code, and when it finishes its last line is `ACP_STATUS=connected`, `ACP_STATUS=waiting_for_approval` or `ACP_STATUS=error`. Exit code 0 with `waiting_for_approval` is the normal result. Give the person the link and the code. A code expires in 15 minutes. After they approve, run:
 
 ```bash
-npx -y @agenticcontrolplane/install connect
+npx -y @agenticcontrolplane/install@latest connect
 ```
 
 That waits up to 75 seconds, saves the key to `~/.acp/credentials` and is safe to run again. The installer recognises Claude Code, Codex, opencode, Qwen Code, Gemini CLI and Antigravity from their environment; any other agent can name itself, for example `--agent=cursor`. If the agent it recognises or you name is installed, only that agent is set up. Otherwise every agent found is set up. Use `--only=a,b` to choose. The package has no dependencies and no install scripts, and checks the bundled installer against a sha256 manifest before running it: [packages/install](packages/install).
@@ -66,7 +66,7 @@ For whichever AI clients it detects:
 
 In `--local` mode, steps 4 to 6 and all other cloud wiring are skipped: no OAuth, no MCP server, no cost wrapper, no shell-rc edits. You get hooks and the on-device engine only. (On current Codex builds the hooks see shell, `apply_patch`, MCP and other local tools; older builds pass only shell commands to hooks. Hosted tools such as web search never reach a hook.)
 
-The installer is idempotent. Running it again upgrades existing entries in place without duplicating them or touching hooks and policies you configured yourself.
+To refresh the harnesses already configured, run `acp-update` or, for npm installations, `npx -y @agenticcontrolplane/install@latest --update`. Restart those harnesses afterward. The update keeps the existing key and does not enroll new harnesses.
 
 ## Trust
 
