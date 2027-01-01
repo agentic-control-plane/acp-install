@@ -16,7 +16,7 @@ const PKG = JSON.parse(readFileSync(join(PKG_DIR, "package.json"), "utf8"));
 
 export const MESSAGES = {
   oldNode: (v) => `ACP needs Node 18 or newer. You have ${v}.`,
-  notInstalled: "ACP is not installed on this machine yet. Run: npx -y @agenticcontrolplane/install",
+  notInstalled: "ACP is not installed on this machine yet. Run: npx -y @agenticcontrolplane/install@latest",
   integrity: "The bundled installer failed its integrity check. Nothing was run.",
   noBash: "ACP needs bash to install on this system.",
   noPowerShell: "ACP needs PowerShell to install on this system.",
@@ -25,8 +25,8 @@ export const MESSAGES = {
     "The Windows installer is not in this package version yet. In PowerShell, run: irm https://agenticcontrolplane.com/install.ps1 | iex",
 };
 
-const HELP = `Usage: npx -y @agenticcontrolplane/install [options]
-       npx -y @agenticcontrolplane/install connect
+const HELP = `Usage: npx -y @agenticcontrolplane/install@latest [options]
+       npx -y @agenticcontrolplane/install@latest connect
 
 Runs the Agentic Control Plane installer bundled in this package, after
 checking it against the sha256 recorded when the package was built.

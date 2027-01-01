@@ -14,10 +14,191 @@
 // It is mirrored verbatim into install.sh (~/.acp/decide.mjs at install time);
 // test/mirror.test.mjs fails CI if the two ever diverge.
 
+// ── Two readings of quotes ────────────────────────────────────────────
+// The floors read a command twice. The first reading pairs every quote
+// character with the next one like it. The second pairs them as a shell does
+// (quoteSpans), so an apostrophe in a comment or an escaped apostrophe does
+// not hide the commands after it. A hold under either reading is a hold: the
+// second reading can only add one, whatever it gets wrong.
+let shellReading = false;   // set only while underBothReadings runs the second
+
+/** `scan(cmd)` under the first reading, then, if that found nothing and the
+ *  command has a quote character, under the second. */
+function underBothReadings(cmd, scan) {
+  const first = scan(cmd);
+  if (first || !/['"]/.test(cmd)) return first;
+  shellReading = true;
+  // The second reading is an addition: if it throws, the first result stands.
+  try { return scan(cmd); } catch { return first; } finally { shellReading = false; }
+}
+
+// Characters after which a `#` starts a comment: blanks and shell operators.
+// `)` is judged separately, by what opened it.
+const WORD_BREAK_RE = /[ \t\n;|&(<>`]/;
+
+/** Pair quotes the way a shell does. Returns, in order, [start, end, kind]
+ *  with `end` inclusive:
+ *    "'"   a single-quoted string (`'…'`, or `$'…'` where `\'` does not
+ *          close it)
+ *    '"'   a double-quoted string; a backslash escapes the next character
+ *    "\\"  a quote escaped by a backslash outside quotes
+ *    "#"   a comment: `#` at the start of a word, to the end of the line
+ *  A quote that never closes is a plain character and opens no span.
+ *  Where it is unsure that a `#` starts a comment it says it does not: inside
+ *  `${…}`, `$[…]`, `((…))` and `$((…))`, and everywhere after a double-quoted
+ *  string that ends inside a `$(…)` or a backtick. One pass, linear: once a
+ *  kind of quote fails to close, no later one of that kind can. */
+function quoteSpans(text) {
+  const s = String(text);
+  const spans = [];
+  if (!s.includes("'") && !s.includes('"')) return spans;
+  const open = [];       // what is open: "(" subshell, "$(" substitution, "x" no comments
+  let noComment = 0;     // how many "x" are in `open`
+  let unsure = false;
+  let tick = false;      // inside backticks
+  let wordStart = true;
+  let dqCloses = true;
+  let ansiCloses = true;
+  const push = (kind) => { open.push(kind); if (kind === "x") noComment++; };
+  const pop = () => { const kind = open.pop(); if (kind === "x") noComment--; return kind; };
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      const next = s[i + 1];
+      if (next === "'" || next === '"') spans.push([i, i + 1, "\\"]);
+      if (next !== "\n") wordStart = false;   // a continued line keeps its state
+      i++;
+      continue;
+    }
+    if (ch === "$") {
+      const next = s[i + 1];
+      wordStart = false;
+      if (next === "$") { i++; continue; }    // `$$'…'` is a plain quote
+      if (next === "{" || next === "[") { push("x"); i++; continue; }
+      if (next !== "'" || !ansiCloses) continue;
+      let j = i + 2;
+      while (j < s.length && s[j] !== "'") j += s[j] === "\\" ? 2 : 1;
+      if (j >= s.length) { ansiCloses = false; continue; }
+      spans.push([i + 1, j, "'"]);
+      i = j;
+      continue;
+    }
+    let end = -1;
+    if (ch === "'") end = s.indexOf("'", i + 1);
+    else if (ch === '"' && dqCloses) {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') j += s[j] === "\\" ? 2 : 1;
+      if (j < s.length) end = j;
+      else dqCloses = false;
+    } else if (ch === "#" && wordStart && !noComment && !unsure) {
+      let j = i + 1;
+      while (j < s.length && s[j] !== "\n" && !(tick && s[j] === "`")) j++;
+      end = j - 1;
+    }
+    if (end >= 0) {
+      if (ch === '"' && endsInsideSubstitution(s.slice(i + 1, end))) unsure = true;
+      spans.push([i, end, ch]);
+      wordStart = false;
+      i = end;
+      continue;
+    }
+    wordStart = WORD_BREAK_RE.test(ch);
+    if (ch === "`") { wordStart = !tick; tick = !tick; }
+    else if (ch === "(") {
+      const prev = s[i - 1] ?? "";
+      if (prev === "(" || s[i + 1] === "(") push("x");
+      else push(prev && "$<>=@?*+!".includes(prev) ? "$(" : "(");
+    } else if (ch === ")") {
+      // After `$(…)` or `<(…)` the word goes on; after a subshell it does not.
+      const kind = pop();
+      wordStart = kind === undefined || kind === "(";
+    } else if (ch === "}" || ch === "]") {
+      if (open[open.length - 1] === "x") pop();
+    }
+  }
+  return spans;
+}
+
+/** True when the text of a double-quoted string has an unmatched `(` or
+ *  backtick, so its closing quote may belong to a string nested inside. */
+function endsInsideSubstitution(inner) {
+  let depth = 0;
+  let ticks = 0;
+  for (const ch of inner) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "`") ticks++;
+  }
+  return depth > 0 || ticks % 2 === 1;
+}
+
+/** shellTokens under the shell reading: a word is what the shell would hand
+ *  over. An escaped quote is the quote character, and inside double quotes
+ *  the backslash before `"`, `\`, `$` or a backtick is gone. Comment text is
+ *  read as plain words. */
+function shellReadingTokens(s) {
+  const spans = quoteSpans(s);
+  const out = [];
+  let buf = "";
+  let next = 0;          // index into spans
+  let commentEnd = -1;   // quote characters up to here are comment text
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (next < spans.length && spans[next][0] === i) {
+      const [, end, kind] = spans[next++];
+      if (kind === "#") commentEnd = end;
+      else {
+        if (kind === "'") {
+          if (buf.endsWith("$") && s[i - 2] !== "$") buf = buf.slice(0, -1);   // `$'…'`
+          buf += s.slice(i + 1, end);
+        } else if (kind === '"') buf += s.slice(i + 1, end).replace(/\\(["\\$`])/g, "$1");
+        else buf += s[end];
+        i = end;
+        continue;
+      }
+    }
+    // A quote that never closes is dropped and the rest joins its word.
+    if ((ch === '"' || ch === "'") && i > commentEnd) { buf += s.slice(i + 1); break; }
+    if (ch === " " || ch === "\t" || ch === "\n") { if (buf) { out.push(buf); buf = ""; } continue; }
+    if (ch === "|" || ch === ";" || ch === "&") { if (buf) { out.push(buf); buf = ""; } break; }
+    buf += ch;
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+/** Split on the separator characters in `seps` that sit outside quotes under
+ *  the shell reading, as { seg, op } where `op` closed the segment. Comment
+ *  text is left out: the shell does not run it. */
+function shellReadingSplit(cmd, seps) {
+  const s = String(cmd);
+  const out = [];
+  let buf = "";
+  let i = 0;
+  const plain = (to) => {
+    for (; i < to; i++) {
+      const ch = s[i];
+      if (!seps.includes(ch)) { buf += ch; continue; }
+      if (buf.trim()) out.push({ seg: buf.trim(), op: ch });
+      buf = "";
+    }
+  };
+  for (const [start, end, kind] of quoteSpans(s)) {
+    plain(start);
+    if (kind === "#") { i = end + 1; continue; }
+    buf += s.slice(start, end + 1);
+    i = end + 1;
+  }
+  plain(s.length);
+  if (buf.trim()) out.push({ seg: buf.trim(), op: "" });
+  return out;
+}
+
 /** Split a command into argv-ish tokens, honoring quotes and stopping at the
  *  first shell control operator (| ; &). Env-assignments and wrappers are kept
  *  as tokens; callers strip them. */
 function shellTokens(cmd) {
+  if (shellReading) return shellReadingTokens(String(cmd));
   const out = [];
   let buf = "";
   let quote = null;
@@ -60,6 +241,7 @@ const SHELL_KEYWORDS = new Set(["if", "then", "elif", "else", "fi", "for", "whil
  *  and newlines), so every command in a compound line is inspected, not just
  *  the first (e.g. `echo hi && rm -rf ~`, `( rm -rf ~ )`, `$(rm -rf ~)`). */
 function splitSegments(cmd) {
+  if (shellReading) return shellReadingSplit(cmd, "|&;\n()").map((x) => x.seg);
   const segs = [];
   let buf = "";
   let quote = null;
@@ -397,14 +579,18 @@ export function hardlineFloor(toolName, toolInput) {
   const name = String(toolName || "");
   if (name !== "Bash" && name !== "run_terminal_cmd" && name !== "shell") return null;
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
-  const cmd = String(input.command || input.cmd || "");
+  return underBothReadings(String(input.command || input.cmd || ""), hardlineScan);
+}
 
+function hardlineScan(cmd) {
   // Token floors run per-segment so a catastrophe hidden after `&&`/`;`/`|`
   // (e.g. `echo ok && rm -rf ~`) is still caught, and recurse into
   // `bash -c "…"` / `eval …` so hand-off to another shell can't launder it.
   // The joined reading is added to the raw one, so it can only add a deny.
   const joined = joinContinuations(stripDataHeredocs(cmd));
-  for (const text of joined === cmd ? [cmd] : [cmd, joined]) {
+  // The shell reading skips the raw text: an apostrophe in a data heredoc body
+  // never closes there, and the body's lines would be read as commands.
+  for (const text of shellReading ? [joined] : joined === cmd ? [cmd] : [cmd, joined]) {
     const tokenFloor = tokenFloorScan(text);
     if (tokenFloor) return tokenFloor;
     const c = text.replace(/\s+/g, " ").trim();
@@ -426,6 +612,7 @@ const DUMP_BINS = new Set(["cat", "head", "tail", "less", "more", "bat", "batcat
 /** Split on unquoted | & ; newline, keeping the operator that FOLLOWS each
  *  segment so a pipe after a dump can be told from a chain before it. */
 function splitSegmentsWithOps(cmd) {
+  if (shellReading) return shellReadingSplit(cmd, "|&;\n");
   const out = [];
   let buf = "";
   let quote = null;
@@ -693,9 +880,9 @@ const FORCE_FLAG_NEXT_LINE_RE = new RegExp(String.raw`\n${FORCE_FLAG}`, "y");
  *  The first `git` and the first `push` after it leave the most text for the
  *  flag, so one probe per run decides it and the scan stays linear. A flag
  *  that opens the next line counts too, as it always has. */
-function isForcePush(masked) {
+function forcePushIn(text) {
   let end = -1;
-  for (const run of masked.split(/[|;&\n]/)) {
+  for (const run of text.split(/[|;&\n]/)) {
     end += run.length + 1;   // index of the separator that closed this run
     const g = /\bgit\b/.exec(run);
     if (!g) continue;
@@ -705,9 +892,51 @@ function isForcePush(masked) {
     if (!p) continue;
     if (FORCE_FLAG_RE.test(run.slice(p.index + 4))) return true;
     FORCE_FLAG_NEXT_LINE_RE.lastIndex = end;
-    if (FORCE_FLAG_NEXT_LINE_RE.test(masked)) return true;
+    if (FORCE_FLAG_NEXT_LINE_RE.test(text)) return true;
   }
   return false;
+}
+
+/** Masked text with its quote characters deleted, the way the shell hands the
+ *  words to git: `"--force"` and `--"force"` become `--force`, `"+"main`
+ *  becomes `+main`. Quotes pair as in maskQuotedProse, so prose spans, empty
+ *  by now, stay empty. A `| ; &` inside a span is not a separator to the
+ *  shell and becomes `_`, so it cannot end the run. A quote that never closes
+ *  is dropped and the rest kept as written. One pass, linear. */
+function dropQuotes(masked) {
+  let out = "";
+  let from = 0;
+  if (shellReading) {
+    for (const [start, end, kind] of quoteSpans(masked)) {
+      if (kind !== "'" && kind !== '"') continue;
+      out += masked.slice(from, start).replace(/['"]/g, "");
+      out += masked.slice(start + 1, end).replace(/[|;&\n]/g, "_");
+      from = end + 1;
+    }
+    return out + masked.slice(from).replace(/['"]/g, "");
+  }
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch !== "'" && ch !== '"') continue;
+    let j = i + 1;
+    while (j < masked.length && !(masked[j] === ch && masked[j - 1] !== "\\")) j++;
+    out += masked.slice(from, i);
+    from = i + 1;
+    if (j >= masked.length) break;
+    out += masked.slice(i + 1, j).replace(/[|;&\n]/g, "_");
+    from = j + 1;
+    i = j;
+  }
+  return out + masked.slice(from);
+}
+
+/** A force push in the masked text as written, or in the same text with the
+ *  quote characters deleted. The second reading is added to the first, so it
+ *  can only add an ask. */
+function isForcePush(masked) {
+  if (forcePushIn(masked)) return true;
+  const bare = dropQuotes(masked);
+  return bare !== masked && forcePushIn(bare);
 }
 
 const DOWNLOADER_RE = /\b(?:curl|wget)\b/;
@@ -766,6 +995,10 @@ export function destructiveFloor(toolName, toolInput, context) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
+  return underBothReadings(cmd, (c) => destructiveScan(c, context));
+}
+
+function destructiveScan(cmd, context) {
   const joined = joinContinuations(stripDataHeredocs(cmd));
   const readings = joined === cmd ? [cmd] : [cmd, joined];
   for (const p of readings.flatMap(sqlPayloads)) {
@@ -800,6 +1033,16 @@ export function destructiveFloor(toolName, toolInput, context) {
  */
 export function maskQuotedProse(s) {
   let out = "";
+  if (shellReading) {
+    let from = 0;
+    for (const [start, end, kind] of quoteSpans(s)) {
+      if (kind !== "'" && kind !== '"') continue;
+      if (!/\s/.test(s.slice(start + 1, end))) continue;
+      out += s.slice(from, start) + kind + kind;
+      from = end + 1;
+    }
+    return out + s.slice(from);
+  }
   for (let i = 0; i < s.length; ) {
     const ch = s[i];
     if (ch !== "'" && ch !== '"') { out += ch; i++; continue; }
@@ -941,6 +1184,10 @@ export function uninstallFloor(toolName, toolInput) {
   const input = typeof toolInput === "string" ? safeParse(toolInput) : (toolInput || {});
   const cmd = String(input.command || input.cmd || "");
   if (!cmd) return null;
+  return underBothReadings(cmd, uninstallScan);
+}
+
+function uninstallScan(cmd) {
   const joined = joinContinuations(stripDataHeredocs(cmd));
   const readings = joined === cmd ? [cmd] : [cmd, joined];
   const texts = [...readings];

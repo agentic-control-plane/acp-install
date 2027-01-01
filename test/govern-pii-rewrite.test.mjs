@@ -8,6 +8,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { stubEnv } from "./fixtures/stub-gateway.mjs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -62,7 +63,7 @@ function run(event, client, response, { tool = "Bash", toolInput = { command: "c
   mkdirSync(join(home, ".acp"), { recursive: true });
   const hook = join(home, ".acp", "govern.mjs");
   writeFileSync(hook, extractGovern());
-  const env = { ...process.env, HOME: home, ACP_BEARER_TOKEN: "test-token", ACP_API_BASE: base, ACP_LOCAL: "", ...CLIENTS[client] };
+  const env = stubEnv(home, base, CLIENTS[client]);
   if (!CLIENTS[client].ACP_CLIENT) delete env.ACP_CLIENT;
   if (!CLIENTS[client].ACP_HARNESS) delete env.ACP_HARNESS;
   const payload = {
@@ -88,18 +89,18 @@ const MOD_OUT = { stdout: "mail [REDACTED:email]", stderr: "", interrupted: fals
 const pre = (extra) => ({ decision: "allow", pii: PII, notice: LINE, ...extra });
 
 test("Pre capabilities: input_rewrite only for outside-party tools, per client", async () => {
-  const want = { claude: ["input_rewrite"], qwen: ["input_rewrite"], cursor: [], codex: [], copilot: [], vscode: [] };
+  const want = { claude: ["native_ask", "input_rewrite"], qwen: ["input_rewrite"], cursor: [], codex: [], copilot: ["native_ask"], vscode: ["native_ask"] };
   for (const [c, caps] of Object.entries(want)) {
     assert.deepEqual((await run("PreToolUse", c, { decision: "allow" }, { tool: MCP, toolInput: MCP_IN })).body.capabilities, caps, c);
   }
   for (const tool of ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep"]) {
-    assert.deepEqual((await run("PreToolUse", "claude", { decision: "allow" }, { tool, toolInput: { command: "x" } })).body.capabilities, [], tool);
+    assert.deepEqual((await run("PreToolUse", "claude", { decision: "allow" }, { tool, toolInput: { command: "x" } })).body.capabilities, ["native_ask"], tool);
   }
 });
 
-test("a VS Code tool id reaching the fallback via Claude settings declares nothing", async () => {
+test("a VS Code tool id reaching the fallback via Claude settings declares no rewrite", async () => {
   const { body } = await run("PreToolUse", "claude", { decision: "allow" }, { tool: "run_in_terminal", toolInput: { command: "ls" } });
-  assert.deepEqual(body.capabilities, []);
+  assert.deepEqual(body.capabilities, ["native_ask"]);
 });
 
 test("Post capabilities: output_rewrite only for proven shapes on Claude Code; never input_rewrite", async () => {

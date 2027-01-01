@@ -43,7 +43,7 @@ anything. The chain is canonical site → this mirror → npm tarball.
 
 To release:
 
-1. Resync the mirror (above) and let `install-sync-check.yml` pass.
+1. Before deploy, run `node scripts/check-hook-release.mjs /path/to/reviewed-plugin /path/to/site` to compare the candidate installer and its website checksum with the reviewed plugin. After deploy, resync the mirror (above), including the identical `bin/decide.mjs` from the pinned plugin commit as `decide.mjs`. Run `node scripts/check-hook-release.mjs /path/to/reviewed-plugin` without a site path to check the actual mirror. Let `install-sync-check.yml` pass.
 2. Bump `version` in `packages/install/package.json` and commit it to `main`.
 3. Tag that commit and push the tag:
    ```bash
@@ -57,7 +57,7 @@ To release:
    `npm publish --provenance --access public` through npm trusted publishing
    (no npm token is stored in this repo).
 
-Tagging stays a manual step: an installer release is a critical path.
+Tagging stays a manual step: an installer release is a critical path. Retire superseded pending releases before approving a new one. After publishing, verify `npm view @agenticcontrolplane/install dist-tags.latest --prefer-online` matches the approved version and run the npm drift workflow against the published tarball. A successful tag push alone does not mean users can install the update.
 
 `.github/workflows/npm-drift.yml` runs daily. It downloads the latest published
 tarball and fails when its bundled installer differs from the live checksums.

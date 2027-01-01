@@ -33,7 +33,7 @@ export function mapWindowsArgs(argv) {
       add("-Agent");
       add("-AgentName", v);
     } else if (a === "--local" || a === "--no-login") return usage(LOCAL_ON_WINDOWS);
-    else return usage(`Unknown option on Windows: ${a}. Run: npx -y @agenticcontrolplane/install --help`);
+    else return usage(`Unknown option on Windows: ${a}. Run: npx -y @agenticcontrolplane/install@latest --help`);
   }
   return { args: out };
 }

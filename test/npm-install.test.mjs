@@ -185,7 +185,7 @@ test("--help prints usage and exits 0 without spawning", async () => {
   const spawn = fakeSpawn();
   const r = await runMain({ argv: ["--help"], platform: "linux", pkgDir: pkgDir(), spawn });
   assert.equal(r.code, 0);
-  assert.match(r.out, /^Usage: npx -y @agenticcontrolplane\/install/);
+  assert.match(r.out, /^Usage: npx -y @agenticcontrolplane\/install@latest /);
   assert.equal(spawn.calls.length, 0);
 });
 
@@ -253,7 +253,7 @@ test("connect with no acp-connect exits 1 with the exact message", async () => {
   const spawn = fakeSpawn();
   const r = await runMain({ argv: ["connect"], env: { ACP_HOME: home }, platform: "linux", pkgDir: pkgDir(), spawn });
   assert.equal(r.code, 1);
-  assert.equal(r.err, "ACP is not installed on this machine yet. Run: npx -y @agenticcontrolplane/install");
+  assert.equal(r.err, "ACP is not installed on this machine yet. Run: npx -y @agenticcontrolplane/install@latest");
   assert.equal(spawn.calls.length, 0);
 });
 

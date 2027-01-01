@@ -12,6 +12,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { stubEnv } from "./fixtures/stub-gateway.mjs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -56,14 +57,7 @@ function runHook(payload, extraEnv = {}) {
   writeFileSync(hook, extractGovern());
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [hook], {
-      env: {
-        ...process.env,
-        HOME: home,
-        ACP_BEARER_TOKEN: "test-token",
-        ACP_API_BASE: base,
-        ACP_LOCAL: "",
-        ...extraEnv,
-      },
+      env: stubEnv(home, base, extraEnv),
     });
     let stdout = "";
     let stderr = "";
@@ -107,7 +101,8 @@ test("ask → surfaces ask to the harness (was: silent allow)", async () => {
 
 test("ask → blocks for codex (no ask primitive)", async () => {
   nextResponse = { decision: "ask", reason: "step_up by policy" };
-  const out = await runHook(CALL, { ACP_CLIENT: "codex" });
+  // Match both identifiers set by install.sh for a Codex hook.
+  const out = await runHook(CALL, { ACP_CLIENT: "codex", ACP_HARNESS: "codex" });
   const parsed = JSON.parse(out);
   assert.equal(parsed.hookSpecificOutput.permissionDecision, "deny");
 });

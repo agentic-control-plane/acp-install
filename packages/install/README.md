@@ -3,8 +3,10 @@
 Installs Agentic Control Plane (ACP), which puts the same allow, ask and deny rules in front of every coding agent on your machine: Claude Code, Cursor, Codex and the others listed in the [coverage matrix](https://agenticcontrolplane.com/coverage).
 
 ```bash
-npx -y @agenticcontrolplane/install
+npx -y @agenticcontrolplane/install@latest
 ```
+
+To refresh an existing installation without repeating sign-in, run `npx -y @agenticcontrolplane/install@latest --update`. Restart the affected agents to load the new hook. `@latest` selects the published npm release, not an unreleased GitHub commit.
 
 ## What it runs
 
@@ -23,8 +25,8 @@ It has no dependencies and no install scripts. On macOS and Linux, options are p
 `--version` and `--help` (or `-h`) are the package's own wherever they appear on the line, and nothing else runs. There is no dry run: `--dry-run` is refused and nothing runs. What the installer writes is described in the [repository README](https://github.com/agentic-control-plane/acp-install#what-the-installer-does) and, file by file, at [agenticcontrolplane.com/install-explained](https://agenticcontrolplane.com/install-explained).
 
 ```bash
-npx -y @agenticcontrolplane/install --version   # package and installer versions
-npx -y @agenticcontrolplane/install connect     # runs ~/.acp/bin/acp-connect (Windows: %USERPROFILE%\.acp\bin\acp-connect.cjs)
+npx -y @agenticcontrolplane/install@latest --version   # package and installer versions
+npx -y @agenticcontrolplane/install@latest connect     # runs ~/.acp/bin/acp-connect (Windows: %USERPROFILE%\.acp\bin\acp-connect.cjs)
 ```
 
 Needs Node 18 or newer, and bash on macOS and Linux.
