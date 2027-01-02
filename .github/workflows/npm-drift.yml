@@ -8,39 +8,64 @@ on:
     # Daily at 07:43 UTC, after the install.sh sync check.
     - cron: "43 7 * * *"
   workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
   compare-with-live:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      verified_version: ${{ steps.verify.outputs.version }}
     steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Compare the published tarball with the live checksums
+        id: verify
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
-          if ! view_out="$(npm view @agenticcontrolplane/install version 2>&1)"; then
-            if printf '%s\n' "$view_out" | grep -q 'E404'; then
-              echo "::notice::@agenticcontrolplane/install is not on npm yet; nothing to compare."
-              exit 0
+          cd "$(mktemp -d "$RUNNER_TEMP/acp-published.XXXXXX")"
+          # Registry propagation can take several minutes after a successful
+          # publish. Retry reads, never the publish. Daily checks run once.
+          expected=${RELEASE_TAG#install-v}
+          if [[ -n "$RELEASE_TAG" && ! "$RELEASE_TAG" =~ ^install-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then exit 1; fi
+          export npm_config_fetch_retries=1 npm_config_fetch_timeout=15000
+          for attempt in {1..17}; do
+            latest=$(npm view @agenticcontrolplane/install@latest version --prefer-online || true)
+            if [[ -n "$latest" && ( -z "$expected" || "$latest" == "$expected" ) ]]; then break; fi
+            if [[ -z "$expected" || $attempt -eq 17 ]]; then
+              echo "::error::Expected ${expected:-a published version}; npm latest is ${latest:-unavailable}."
+              exit 1
             fi
-            echo "::error::npm view failed:"
-            printf '%s\n' "$view_out"
-            exit 1
-          fi
-          npm pack @agenticcontrolplane/install@latest >/dev/null
-          tar -xzf agenticcontrolplane-install-*.tgz
-          manifest=package/scripts/manifest.json
-          test -f "$manifest" || { echo "::error::the published tarball has no scripts/manifest.json"; exit 1; }
-          node -e 'const f=require(process.argv[1]).files||{};if(!f["install.sh"]||!f["install.sh"].sha256){console.error("::error::the published manifest does not list install.sh");process.exit(1)}' "$PWD/$manifest"
+            echo "Waiting for npm latest=$expected (currently ${latest:-unavailable})"
+            sleep 30
+          done
+          npm pack @agenticcontrolplane/install@latest --ignore-scripts --prefer-online >/dev/null
+          archive="agenticcontrolplane-install-$latest.tgz"
+          # Read only known members. Never unpack or execute package code.
+          tar -xOzf "$archive" package/package.json | jq -e --arg version "$latest" '.name == "@agenticcontrolplane/install" and .version == $version' >/dev/null
+          manifest=manifest.json
+          tar -xOzf "$archive" package/scripts/manifest.json > "$manifest"
+          jq -e '.files["install.sh"].sha256 | test("^[a-f0-9]{64}$")' "$manifest" >/dev/null
           fail=0
-          for f in $(node -p 'Object.keys(require(process.argv[1]).files).join(" ")' "$PWD/$manifest"); do
-            recorded="$(node -p 'require(process.argv[1]).files[process.argv[2]].sha256' "$PWD/$manifest" "$f")"
-            bundled="$(sha256sum "package/scripts/$f" | awk '{print $1}')"
+          jq -e '.files | (keys - ["install.sh", "install.ps1"]) == []' "$manifest" >/dev/null
+          for f in install.sh install.ps1; do
+            if [[ $f == install.ps1 ]] && ! jq -e '.files["install.ps1"]' "$manifest" >/dev/null; then continue; fi
+            recorded=$(jq -er --arg file "$f" '.files[$file].sha256' "$manifest")
+            bundled=$(tar -xOzf "$archive" "package/scripts/$f" | sha256sum | awk '{print $1}')
             live="$(curl -fsS "https://agenticcontrolplane.com/$f.sha256" | awk '{print $1}')"
-            if [ "$bundled" != "$recorded" ]; then
+            served="$(curl -fsS "https://agenticcontrolplane.com/$f" | sha256sum | awk '{print $1}')"
+            if [ "$served" != "$live" ]; then
+              echo "::error::The public $f does not match its published checksum."
+              fail=1
+            elif [ "$bundled" != "$recorded" ]; then
               echo "::error::package/scripts/$f does not match its own manifest ($bundled vs $recorded)."
               fail=1
             elif [ -z "$live" ] || [ "$live" != "$recorded" ]; then
@@ -50,8 +75,28 @@ jobs:
               echo "$f matches the live checksum ($recorded)"
             fi
           done
-          if ! node -e 'process.exit(require(process.argv[1]).files["install.ps1"] ? 0 : 1)' "$PWD/$manifest" \
+          if ! jq -e '.files["install.ps1"]' "$manifest" >/dev/null \
              && curl -fsS -o /dev/null "https://agenticcontrolplane.com/install.ps1.sha256"; then
             echo "::warning::the site serves install.ps1 but the published package does not bundle it yet."
           fi
-          exit "$fail"
+          if [ "$fail" != 0 ]; then exit 1; fi
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
+
+  terminal-upgrade:
+    needs: compare-with-live
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Confirm the watchdog catches hidden reads
+        run: python3 scripts/test-terminal-upgrade.py
+      - name: Public npx upgrade with terminal input open and nobody answering
+        env:
+          VERIFIED_VERSION: ${{ needs.compare-with-live.outputs.verified_version }}
+        run: python3 scripts/terminal-upgrade.py

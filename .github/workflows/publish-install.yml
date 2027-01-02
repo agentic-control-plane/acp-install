@@ -77,3 +77,10 @@ jobs:
       - name: publish
         working-directory: packages/install
         run: npm publish --provenance --access public
+  verify-published:
+    needs: publish
+    permissions:
+      contents: read
+    uses: ./.github/workflows/npm-drift.yml
+    with:
+      release_tag: ${{ github.ref_name }}

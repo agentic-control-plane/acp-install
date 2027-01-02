@@ -59,7 +59,7 @@ To release:
 
 Tagging stays a manual step: an installer release is a critical path. Retire superseded pending releases before approving a new one. After publishing, verify `npm view @agenticcontrolplane/install dist-tags.latest --prefer-online` matches the approved version and run the npm drift workflow against the published tarball. A successful tag push alone does not mean users can install the update.
 
-`.github/workflows/npm-drift.yml` runs daily. It downloads the latest published
+`.github/workflows/npm-drift.yml` runs daily and immediately after npm publication. The post-publish check waits for the registry's `latest` tag to propagate without retrying publication. It compares the actual served bytes as well as the published digest. A separate Ubuntu job runs the public `npx` upgrade in a temporary home with terminal input open, a mock Hermes prompt and no real workspace key. A 90-second timeout catches invisible reads. The real Hermes installation is tested separately by `harness-canary.yml`. It downloads the latest published
 tarball and fails when its bundled installer differs from the live checksums.
 That failure means the package is behind the site: resync and release.
 
