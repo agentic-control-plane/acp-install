@@ -1020,6 +1020,50 @@ HAS_CODEX=false
 HAS_OPENCLAW=false
 HAS_OPENCODE=false
 INSTALLED=""
+# Report registration, not runtime activity. No network calls or credential output.
+ACP_CLAUDE_REVIEW=false
+ACP_CLAUDE_DUPLICATE=false
+ACP_UPDATE_SKIPPED=""
+_acp_health_summary() {
+  local name review="" installed="${INSTALLED:-}" hook="${GOVERN_NEW_VERSION:-}"
+  local names=() targets="${TARGETS// + /,}"
+  IFS=, read -r -a names <<< "$targets"
+  installed="${installed//Codex (needs \/hooks)/Codex}"
+  echo "  ACP setup summary"
+  case ", $installed, " in
+    *", Codex, "*) echo "  Trust check: open /hooks in Codex and review the ACP hook. Codex skips untrusted hooks." ;;
+  esac
+  if [ "$ACP_CLAUDE_REVIEW" = true ]; then echo "  Claude Code: plugin update unverified. Retry: claude plugin update agentic-control-plane@acp"; fi
+  if [ "$ACP_CLAUDE_DUPLICATE" = true ]; then echo "  Claude Code: check for duplicate hooks before restarting."; fi
+  for name in "${names[@]}"; do
+    case ", $installed, " in *", $name, "*) continue ;; esac
+    review="${review:+$review, }$name"
+  done
+  if [ -n "$review" ]; then echo "  Setup incomplete: $review. See the instructions above."; fi
+  if [ -n "$ACP_UPDATE_SKIPPED" ]; then echo "  Left unchanged: $ACP_UPDATE_SKIPPED"; fi
+  if [[ $hook =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "  Shared hook on disk: v$hook"; fi
+  if [ "${1:-}" = already-listed ]; then
+    echo "  Configured: ${installed:-none confirmed}"
+  elif [ "${1:-}" != pending ]; then
+    echo "  Hooks installed for: ${installed:-none confirmed}"
+  fi
+  if [ "${1:-}" = pending ]; then
+    if [ -n "$installed" ]; then
+      echo "  After approval and connection, restart or reload the listed agents."
+      echo "  Activity not verified. Then run a tool in each agent and check $DASHBOARD_BASE/activity."
+    fi
+    return 0
+  fi
+  if [ -n "$installed" ]; then
+    echo "  Restart or reload the listed agents to pick up changes."
+    if [ "$LOCAL_MODE" = true ]; then
+      echo "  Activity not verified. Run a tool and check ~/.acp/audit.jsonl."
+    else
+      echo "  Activity not verified. Run a tool in each agent and check $DASHBOARD_BASE/activity."
+    fi
+  fi
+  return 0
+}
 
 if [ -d "$HOME/.claude" ] || command -v claude > /dev/null 2>&1; then
   HAS_CLAUDE=true
@@ -1593,7 +1637,7 @@ if [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = false ]; then
   ACP_FLOOR=""
   echo ""
   if [ "$LOCAL_MODE" = true ]; then
-    echo "  Safety floor: rm -rf /, mkfs and fork bombs are always refused; force-push, destructive SQL, curl|sh and deletes outside the working directory ask first, in every harness above. (on)"
+    echo "  Safety floor: applies only to calls that reach a loaded, trusted ACP hook."
   else
     echo "  Safety floor: while it is on, force-push, destructive SQL and curl|sh wait for a person in every harness above."
     echo "  New workspaces start with it on. This install does not change the setting of an existing workspace."
@@ -1722,6 +1766,7 @@ elif [ "${#HARNESS_SLUG[@]}" -gt 0 ] && [ "$UPDATE_MODE" = true ]; then
     for _s in $_new_found; do
       for _i in "${!HARNESS_SLUG[@]}"; do
         if [ "${HARNESS_SLUG[$_i]}" = "$_s" ]; then
+          ACP_UPDATE_SKIPPED="${ACP_UPDATE_SKIPPED:+$ACP_UPDATE_SKIPPED, }${HARNESS_NAME[$_i]}"
           echo "    ${HARNESS_NAME[$_i]}  ${C_DIM}(${HARNESS_FILES[$_i]})${C_RESET}"
         fi
       done
@@ -8421,6 +8466,7 @@ if [ "$HAS_CLAUDE" = true ] && [ "$UPDATE_MODE" = true ]; then
     CLAUDE_COVERED=true
     echo "  [Claude Code] Refreshed the shared hook. Direct registration unchanged."
     if [ -n "$CLAUDE_REFRESH_VERSION" ]; then
+      ACP_CLAUDE_DUPLICATE=true
       echo "  [Claude Code] Double governance detected: plugin and direct hook present. Review Claude settings; neither registration was removed."
     fi
   fi
@@ -8433,6 +8479,7 @@ if [ "$HAS_CLAUDE" = true ] && [ "$UPDATE_MODE" = true ]; then
       echo "  [Claude Code] ACP plugin v$_active verified. Restart Claude Code to load it."
       CLAUDE_COVERED=true
     else
+      ACP_CLAUDE_REVIEW=true
       echo "  [Claude Code] Could not verify the ACP plugin update. No replacement hook installed."
       echo "    Retry: claude plugin update agentic-control-plane@acp"
     fi
@@ -9439,7 +9486,7 @@ PROVIDERBLOCK
     '  the key from the `ACP_KEY` environment variable, which only the launcher sets. For headless priced runs' \
     '  use `~/.acp/bin/codex-acp exec …`.'
   if [ "$CODEX_COVERED" = true ]; then
-  echo "  [Codex] AGENTS.md directive installed — hooks govern every tool call, acp_check available on request"
+  echo "  [Codex] AGENTS.md directive installed. Hook checks require registration and trust."
   echo "  ${C_GREEN}✓${C_RESET} [Codex] hooks feature enabled + PreToolUse/PostToolUse hooks + MCP connector wired"
   fi
 
@@ -9467,16 +9514,16 @@ EOF
   echo "  ${C_GREEN}✓${C_RESET} [Codex] Cost X-ray wrapper installed: codex-acp"
   [ "$ADDED_PATH" = true ] && echo "  ${C_DIM}Added ~/.acp/bin to PATH (open a new terminal to pick it up)${C_RESET}"
   elif [ "$CODEX_COVERED" = true ]; then
-  echo "  ${C_GREEN}✓${C_RESET} [Codex] hooks feature enabled + PreToolUse/PostToolUse hooks (local: shell commands governed on-device)"
+  echo "  ${C_GREEN}✓${C_RESET} [Codex] PreToolUse/PostToolUse hooks registered for local checks. Trust required."
   fi # LOCAL_MODE (Codex cloud wiring)
   # Codex gates hooks behind a one-time review (its hook trust store):
   # a hooks.json it hasn't been told to trust is listed but silently never
   # run. There is no flag we could (or should) set for the user — the
   # review is the point. Say it, loudly, or the hook is dead on arrival.
-  echo "  ${C_RED}!${C_RESET} [Codex] One-time step: run ${C_DIM}/hooks${C_RESET} inside Codex and trust the ACP hook."
-  echo "    Codex silently skips hooks it hasn't reviewed — until you do this, Codex is not governed."
-  echo "    Re-run this installer and you must trust it again — the hash covers the hook command."
-  if [ "$CODEX_COVERED" = true ]; then INSTALLED="${INSTALLED:+$INSTALLED, }Codex (needs /hooks)"; fi
+  if [ "$CODEX_COVERED" = true ]; then
+    echo "  ${C_RED}!${C_RESET} [Codex] Review the ACP hook in ${C_DIM}/hooks${C_RESET}. Codex skips untrusted hooks."
+    INSTALLED="${INSTALLED:+$INSTALLED, }Codex (needs /hooks)"
+  fi
 fi
 
 # ── Step 1d: OpenClaw setup ───────────────────────────────────────────
@@ -9931,21 +9978,16 @@ if [ "$LOCAL_MODE" = true ]; then
 POLICY
   fi
   echo ""
-  echo "  ${C_GREEN}ALLOW${C_RESET}  local mode active — no account, nothing leaves your machine"
-  echo "  ${C_DIM}Hooks installed for:${C_RESET} ${INSTALLED:-none yet}"
   _acp_left_line
-  [ "$HAS_CODEX" = true ] && echo "  ${C_DIM}Codex note: PreToolUse/PostToolUse hooks cover every local tool call, not just shell commands.${C_RESET}"
+  if [ -n "$INSTALLED" ]; then
+    echo "  Local mode: policy and safety checks apply only to calls that reach a loaded, trusted ACP hook."
+    echo "  Policy: ${C_DIM}~/.acp/policy.json${C_RESET} (allow / ask / deny)."
+    echo "  Watch local activity: ${C_DIM}tail -f ~/.acp/audit.jsonl${C_RESET}"
+  else
+    echo "  No local hook registration confirmed. Resolve the setup issues above before relying on ACP."
+  fi
   echo ""
-  echo "  Decisions run on-device from ${C_DIM}~/.acp/policy.json${C_RESET} (edit it — allow / ask / deny)."
-  echo "  Every call is logged to ${C_DIM}~/.acp/audit.jsonl${C_RESET}:"
-  echo "    ${C_DIM}tail -f ~/.acp/audit.jsonl${C_RESET}"
-  echo ""
-  echo "  Your rules apply from the first call; there is no mode switch in local mode."
-  echo "  The safety floor applies regardless: rm -rf on your home or root, disk wipes,"
-  echo "  and fork bombs are always blocked; force-push, destructive SQL, piping a download"
-  echo "  into a shell, and deleting outside your project are held for your approval."
-  echo ""
-  echo "  Restart your AI client to activate the hook."
+  _acp_health_summary
   echo "  Want team control, cost X-ray, and a shared console across everyone's agents?"
   echo "  Re-run without ${C_DIM}--local${C_RESET} to connect a workspace."
   echo ""
@@ -9971,8 +10013,8 @@ if [ "$UPDATE_MODE" = true ]; then
     exit 1
   fi
   echo ""
-  echo "  ${C_GREEN}✓${C_RESET} Updated. Hooks installed for: ${INSTALLED:-none yet}"
-_acp_left_line
+  _acp_left_line
+  _acp_health_summary
   echo "  Credentials unchanged (~/.acp/credentials)."
   echo ""
   exit 0
@@ -10026,10 +10068,8 @@ if [ -z "$_ACP_KEY_ENV" ] && [ -n "$CREDS_BEFORE" ]; then
   echo ""
   if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     echo ""
-    if [ "$ACP_NONBLOCK" = true ]; then echo "  Hooks installed for: ${INSTALLED:-none yet}"; fi
-    if [ -n "$NOT_COVERED" ]; then _acp_left_line; echo "  View your audit logs:"
-    else echo "  You're all set. View your audit logs:"; fi
-    echo "  $DASHBOARD_BASE/activity"
+    _acp_left_line
+    _acp_health_summary
     echo ""
     # Hooks were rewritten with the existing key, so this is a finished
     # install; report it so a typed floor answer (step 1c) reaches the
@@ -10271,8 +10311,8 @@ if [ "$ACP_NONBLOCK" = true ]; then
   echo ""
   echo "  Set up for: ${INSTALLED:-none yet}"
 _acp_left_line
-  echo "  A hook now runs before and after each tool call in those tools. Until the"
-  echo "  approval is finished, it sends nothing to ACP, and those tools work as before."
+  echo "  Not connected. The hook sends no tool calls to ACP before approval."
+  _acp_health_summary pending
   echo ""
   if [ "$_nb_status" = waiting_for_approval ]; then
     echo "  One step left, for the person at this machine:"
@@ -10625,7 +10665,7 @@ if [ "$HAS_CLAUDE" = true ] && ! _acp_is_left "Claude Code"; then
   echo "  Then restart Claude Code (Ctrl+C, then claude --continue)"
   echo ""
   echo "  Claude Code — two ways to run:"
-  echo "    claude       tool calls governed + audited (hooks)"
+  echo "    claude       tool checks after hook activation"
   echo "    claude-acp   the above PLUS every model call priced —"
   echo "                 the cost X-ray, billed to your own account"
 fi
@@ -10637,14 +10677,14 @@ if [ "$HAS_CODEX" = true ] && ! _acp_is_left "Codex"; then
   echo "  ${C_RED}!${C_RESET} Codex is not governed until you run ${C_DIM}/hooks${C_RESET} inside Codex and trust the ACP hook (again after each re-run of this installer)."
   echo ""
   echo "  Codex — two ways to run:"
-  echo "    codex        tool calls governed + audited (hooks)"
+  echo "    codex        tool checks after hook activation and trust"
   echo "    codex-acp    the above PLUS every model call priced —"
   echo "                 the cost X-ray, billed to your own account"
 fi
 if ! _acp_is_left "opencode" && [ "$HAS_OPENCODE" = true ] && [ "$LOCAL_MODE" = false ]; then
   echo ""
   echo "  opencode — two ways to run:"
-  echo "    opencode      tool calls governed + audited (plugin)"
+  echo "    opencode      tool checks after plugin activation"
   echo "    opencode-acp  the above PLUS every model call priced —"
   echo "                  the cost X-ray via the acp/<model> provider"
 fi
@@ -10654,7 +10694,7 @@ for _lb in hermes qwen pi prime grok dsh; do
   if [ "$LOCAL_MODE" = false ] && [ -x "$CONFIG_DIR/bin/$_lb-acp" ]; then
     echo ""
     echo "  $_lb — two ways to run:"
-    echo "    $_lb        tool calls governed + audited"
+    echo "    $_lb        tool checks after activation"
     echo "    $_lb-acp    the above PLUS every model call priced (the cost X-ray)"
   fi
 done
@@ -10707,6 +10747,7 @@ if [ "$_ACP_KEY_LATE_REJECT" = true ]; then
   exit 1
 fi
 ACP_STEP="done"
+_acp_health_summary already-listed
 [ "$UPDATE_MODE" = false ] && _acp_report completed 0 >/dev/null
 # The install is finished: closing the terminal from here on is not a failed
 # install, even when no report was sent.
