@@ -1246,8 +1246,17 @@ _acp_direct_claude_hook() {
       const groups = settings.hooks?.PreToolUse;
       if (settings.disableAllHooks || !Array.isArray(groups)) process.exit(1);
       const target = path.join(home, ".acp/govern.mjs");
-      const paths = ["$HOME/.acp/govern.mjs", "${HOME}/.acp/govern.mjs", "~/.acp/govern.mjs", target];
-      const commands = new Set(paths.flatMap(p => [p, `"${p}"`]).flatMap(p => [
+      // Quoting a tilde suppresses expansion. Accept it only unquoted.
+      const variables = ["$HOME/.acp/govern.mjs", "${HOME}/.acp/govern.mjs"];
+      const paths = ["~/.acp/govern.mjs", ...variables.map(p => `"${p}"`)];
+      if (!/[\s*?\[\]]/.test(target)) paths.push(...variables);
+      // A literal HOME can have repeated separators, unlike path.join().
+      // Only consider these two exact spellings, never normalize hook text.
+      for (const absolute of new Set([target, `${home}/.acp/govern.mjs`])) {
+        if (!/["$`\\\r\n]/.test(absolute)) paths.push(`"${absolute}"`);
+        if (/^\/[a-zA-Z0-9./_@+-]+$/.test(absolute)) paths.push(absolute);
+      }
+      const commands = new Set(paths.flatMap(p => [
         `node ${p}`, `env ACP_CLIENT=claude-code-plugin node ${p}`
       ]));
       const active = groups.some(group => group && !group.disabled &&
