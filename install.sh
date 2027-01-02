@@ -1235,9 +1235,48 @@ _selected() { case " $SELECTED " in *" $1 "*) return 0;; esac; return 1; }
 # looks for the artifact that harness's own install block writes, so a
 # half-finished install reads as not-wired and gets repaired rather than
 # skipped. Only ever called from an `if`, so a false return is a verdict.
+CLAUDE_REFRESH_VERSION=""
+# A mention of govern.mjs in notes, a disabled hook, or a registration
+# for another dispatcher is not evidence of an ACP PreToolUse hook.
+_acp_direct_claude_hook() {
+  node -e '
+    const fs = require("fs"), path = require("path"), home = process.argv[1];
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(home, ".claude/settings.json"), "utf8"));
+      const groups = settings.hooks?.PreToolUse;
+      if (settings.disableAllHooks || !Array.isArray(groups)) process.exit(1);
+      const target = path.join(home, ".acp/govern.mjs");
+      const paths = ["$HOME/.acp/govern.mjs", "${HOME}/.acp/govern.mjs", "~/.acp/govern.mjs", target];
+      const commands = new Set(paths.flatMap(p => [p, `"${p}"`]).flatMap(p => [
+        `node ${p}`, `env ACP_CLIENT=claude-code-plugin node ${p}`
+      ]));
+      const active = groups.some(group => group && !group.disabled &&
+        [undefined, "", "*", ".*"].includes(group.matcher) && Array.isArray(group.hooks) &&
+        group.hooks.some(h => h?.type === "command" && !h.disabled && !h.async &&
+          typeof h.command === "string" && commands.has(h.command.trim())));
+      process.exit(active ? 0 : 1);
+    } catch { process.exit(1); }
+  ' "$(_acp_np "$HOME")" 2>/dev/null
+}
+_acp_enabled_user_plugin() {
+  node -e '
+    const fs = require("fs"), path = require("path"), id = "agentic-control-plane@acp";
+    const read = file => JSON.parse(fs.readFileSync(path.join(process.argv[1], ".claude", file), "utf8"));
+    try {
+      const settings = read("settings.json");
+      const active = !settings.disableAllHooks && settings.enabledPlugins?.[id] === true;
+      const entries = read("plugins/installed_plugins.json").plugins?.[id];
+      const user = Array.isArray(entries) && entries.find(p => p?.scope === "user");
+      if (active && typeof user?.version === "string" && /^\d+\.\d+\.\d+$/.test(user.version)) process.stdout.write(user.version);
+    } catch { /* malformed or missing: do not enroll */ }
+  ' "$(_acp_np "$HOME")" 2>/dev/null
+}
 _already_wired() {
   case "$1" in
-    claude-code) [ -f "$HOME/.claude/settings.json" ] && grep -q 'govern' "$HOME/.claude/settings.json" 2>/dev/null ;;
+    claude-code)
+      # The marketplace path deliberately removes the direct govern.mjs hook.
+      CLAUDE_REFRESH_VERSION="$(_acp_enabled_user_plugin)"
+      [ -n "$CLAUDE_REFRESH_VERSION" ] || _acp_direct_claude_hook ;;
     cursor)      [ -f "$HOME/.cursor/hooks.json" ] && grep -q 'govern' "$HOME/.cursor/hooks.json" 2>/dev/null ;;
     codex)       [ -f "$HOME/.codex/config.toml" ] && grep -q 'acp' "$HOME/.codex/config.toml" 2>/dev/null ;;
     openclaw)    [ -f "$HOME/.openclaw/settings.json" ] && grep -q 'govern' "$HOME/.openclaw/settings.json" 2>/dev/null ;;
@@ -1731,7 +1770,12 @@ if [ "$HAS_HERMES" = true ] && [ "$LOCAL_MODE" = false ]; then
   fi
   # Hermes treats external plugins as opt-in: without `plugins enable acp` the
   # package is installed but registers no hooks. `enable` is idempotent.
-  if [ "$HERMES_PLUGIN_OK" = true ] && "$HERMES_BIN" plugins enable acp >/dev/null 2>&1; then
+  # Hermes can ask to replace built-in tools even on re-enable. Never let
+  # an invisible question consume the user's terminal or piped installer.
+  if [ "$HERMES_PLUGIN_OK" = true ]; then
+    echo "  [Hermes] Enabling ACP without permission to replace built-in tools..."
+  fi
+  if [ "$HERMES_PLUGIN_OK" = true ] && "$HERMES_BIN" plugins enable acp </dev/null >/dev/null 2>&1; then
     echo "  ${C_GREEN}✓ Hermes governed${C_RESET} — acp-hermes $ACP_PIN_HERMES_VERSION installed and enabled; it reads the workspace key from ~/.acp/credentials (or ACP_BEARER_TOKEN)."
     echo "    Not signed in yet? acp-hermes login --device"
     INSTALLED="${INSTALLED:+$INSTALLED, }Hermes"
@@ -8360,7 +8404,31 @@ acp_write_directive() {
 # ── Step 1a: Claude Code setup ────────────────────────────────────────
 ACP_STEP="claude_code"
 
-if [ "$HAS_CLAUDE" = true ]; then
+if [ "$HAS_CLAUDE" = true ] && [ "$UPDATE_MODE" = true ]; then
+  # Direct hooks use the refreshed shared dispatcher. Never switch methods
+  # or change Claude registrations during an update.
+  CLAUDE_COVERED=false
+  if _acp_direct_claude_hook; then
+    CLAUDE_COVERED=true
+    echo "  [Claude Code] Refreshed the shared hook. Direct registration unchanged."
+    if [ -n "$CLAUDE_REFRESH_VERSION" ]; then
+      echo "  [Claude Code] Double governance detected: plugin and direct hook present. Review Claude settings; neither registration was removed."
+    fi
+  fi
+  if [ -n "$CLAUDE_REFRESH_VERSION" ]; then
+    echo "  [Claude Code] Refreshing ACP plugin v$CLAUDE_REFRESH_VERSION..."
+    if claude plugin marketplace update acp </dev/null >/dev/null 2>&1 &&
+       claude plugin update agentic-control-plane@acp </dev/null >/dev/null 2>&1 &&
+       _active="$(_acp_enabled_user_plugin)" && [ -n "$_active" ] &&
+       [ "$_active" = "$(_acp_claude_marketplace_version)" ]; then
+      echo "  [Claude Code] ACP plugin v$_active verified. Restart Claude Code to load it."
+      CLAUDE_COVERED=true
+    else
+      echo "  [Claude Code] Could not verify the ACP plugin update. No replacement hook installed."
+      echo "    Retry: claude plugin update agentic-control-plane@acp"
+    fi
+  fi
+elif [ "$HAS_CLAUDE" = true ]; then
   echo "  [Claude Code] Setting up governance..."
 
   # ── Preferred path: install the PLUGIN. It carries the hooks,
@@ -8670,6 +8738,9 @@ if [ "$HAS_CLAUDE" = true ]; then
     fi
   fi
 
+fi
+
+if [ "$HAS_CLAUDE" = true ]; then
   # ── Cost X-ray wrapper (pricing out of the box) ─────────────────────
   # Hooks govern tool calls but can't see model traffic. `claude-acp` also
   # routes MODEL calls through the ACP proxy so every session is priced
