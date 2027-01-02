@@ -188,7 +188,7 @@ test("acp-session-summary filters by the caller's clientName prefix, defaulting 
 test("end-of-run summary mentions codex-acp alongside plain codex, symmetric with claude-acp", () => {
   assert.match(
     INSTALL_SH,
-    /echo "  Codex — two ways to run:"\n\s*echo "    codex        tool calls governed \+ audited \(hooks\)"\n\s*echo "    codex-acp    the above PLUS every model call priced/,
+    /echo "  Codex — two ways to run:"\n\s*echo "    codex\s+tool checks after hook activation and trust"\n\s*echo "    codex-acp\s+the above PLUS every model call priced/,
     "expected the final summary's HAS_CODEX branch to advertise codex-acp",
   );
 });
