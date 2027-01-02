@@ -31,16 +31,20 @@ const code = Number(exitArg);
 code === 0 ? ok("installer exited 0") : bad(`installer exited ${exitArg}`);
 let log = "";
 try { log = readFileSync(logPath, "utf8"); } catch (e) { bad(`install log unreadable: ${logPath}`, e.message); }
-if (log) {
+if (!log.trim()) bad('install log is empty');
+else {
   const died = log.match(/Install did not finish \(step: ([^,]+), exit (\d+)\)/);
   died ? bad(`installer reported failure at step ${died[1]} (exit ${died[2]})`) : ok("no 'Install did not finish' line");
   /\[Claude Code\] (ACP plugin|hooks \+ MCP registered directly)/.test(log)
     ? ok("claude_code step completed (plugin or direct hook wiring reported)")
     : bad("no Claude Code success line in the log: claude_code step did not complete");
   // Pre-seeded key + no terminal = the "keeping the existing key" finish.
-  /keeping the existing key/i.test(log) && /You're all set/.test(log)
-    ? ok("finished on the existing-key path (no login attempted)")
-    : bad("did not reach the existing-key finish (\"You're all set\")");
+  const summary = log.split('ACP setup summary');
+  /keeping the existing key/i.test(summary[0]) && summary.length === 2 &&
+    /Hooks installed for:[^\r\n]*\bClaude Code\b/.test(summary[1]) &&
+    /Activity not verified\./.test(summary[1])
+    ? ok('existing key retained; Claude registration and activity check reported')
+    : bad('missing existing-key finish or Claude setup summary');
   // The pinned govern.mjs must land. A failed pinned fetch (e.g. native curl
   // handed an msys -o path) falls back to the bundled copy, which still
   // passes the size check below, so the log line is the evidence.
